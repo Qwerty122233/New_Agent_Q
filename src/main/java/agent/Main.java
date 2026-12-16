@@ -13,7 +13,6 @@ public final class Main {
 
     private Main() {
     }
-
     public static void main(String[] args) throws Exception {
         System.out.println(banner());
 
@@ -27,7 +26,7 @@ public final class Main {
         }
 
         Path root = Path.of("").toAbsolutePath();
-        List<Tool> tools = List.of(new ReadFileTool(root), new ShellTool(root, Duration.ofSeconds(30)));
+        List<Tool> tools = List.of(new ReadFileTool(root), new WriteFileTool(root), new EditTool(root), new GlobTool(root), new GrepTool(root), new ShellTool(root, Duration.ofSeconds(30)));
 
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in));
         PermissionGate gate = (tool, call) -> {
