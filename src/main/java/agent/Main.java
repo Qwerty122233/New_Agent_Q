@@ -1,5 +1,7 @@
 package agent;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -14,29 +16,45 @@ public final class Main {
 
     public static void main(String[] args) throws Exception {
         System.out.println(banner());
-        if (args.length == 0) {
-            System.out.println("用法: Main <任务描述>，例如: Main pom.xml 里有哪些依赖");
-            return;
-        }
 
         ModelClient model;
         try {
             model = DeepSeekClient.fromEnv();
         } catch (IllegalStateException e) {
-            System.out.println("错误: " + e.getMessage() + "。请设置环境变量，或在当前目录的 .env 里写 AGENT_API_KEY=sk-...");
+            System.out.println("错误: " + e.getMessage() + "。请在 .env 里写 AGENT_API_KEY=sk-...");
             System.exit(1);
             return;
         }
 
         Path root = Path.of("").toAbsolutePath();
         List<Tool> tools = List.of(new ReadFileTool(root), new ShellTool(root, Duration.ofSeconds(30)));
-        AgentLoop loop = new AgentLoop(model, systemPrompt(root), tools, MAX_TURNS);
 
-        String answer = loop.run(String.join(" ", args));
+        BufferedReader in = new BufferedReader(new InputStreamReader(System.in));
+        PermissionGate gate = (tool, call) -> {
+            if (!tool.destructive()) return true;
+            System.out.print("允许执行 " + call.name() + " " + call.arguments() + " ? [y/n] ");
+            try {
+                return "y".equalsIgnoreCase(in.readLine());
+            } catch (java.io.IOException e) {
+                return false;
+            }
+        };
 
-        printTrace(loop.messages());
-        System.out.println("=== 回答 ===");
-        System.out.println(answer);
+        AgentLoop loop = new AgentLoop(model, systemPrompt(root), tools, MAX_TURNS, gate);
+        System.out.println("输入 exit 退出");
+
+        while (true) {
+            System.out.print("you> ");
+            String line = in.readLine();
+            if (line == null || line.equals("exit")) break;
+            if (line.isBlank()) continue;
+
+            int before = loop.messages().size();
+            String answer = loop.run(line);
+
+            printTrace(loop.messages().subList(before, loop.messages().size()));
+            System.out.println("agent> " + answer);
+        }
     }
 
     static String banner() {
@@ -51,15 +69,14 @@ public final class Main {
     }
 
     private static void printTrace(List<Message> messages) {
-        System.out.println("=== 过程 ===");
         for (Message message : messages) {
             switch (message) {
                 case Message.Assistant a -> {
                     for (ToolCall call : a.toolCalls()) {
-                        System.out.println("-> 调用 " + call.name() + " " + preview(call.arguments()));
+                        System.out.println("  -> 调用 " + call.name() + " " + preview(call.arguments()));
                     }
                 }
-                case Message.ToolResult t -> System.out.println("<- 结果 " + preview(t.content()));
+                case Message.ToolResult t -> System.out.println("  <- 结果 " + preview(t.content()));
                 case Message.User u -> {
                 }
             }

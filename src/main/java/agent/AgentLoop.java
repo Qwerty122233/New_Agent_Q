@@ -7,15 +7,22 @@ import java.util.Map;
 
 public final class AgentLoop {
 
-    ModelClient model;  String systemPrompt;  int maxTurns;
+    private final ModelClient model;
+    private final String systemPrompt;
+    private final int maxTurns;
+    private final PermissionGate gate;
     private final Map<String, Tool> tools = new LinkedHashMap<>();
-    List<ToolSpec> specs;
-    List<Message> messages = new ArrayList<>();
+    private final List<ToolSpec> specs;
+    private final List<Message> messages = new ArrayList<>();
 
     public AgentLoop(ModelClient model, String systemPrompt, List<Tool> tools, int maxTurns) {
+        this(model, systemPrompt, tools, maxTurns, (tool, call) -> true);
+    }
+    public AgentLoop(ModelClient model, String systemPrompt, List<Tool> tools, int maxTurns, PermissionGate gate) {
         this.model = model;
         this.systemPrompt = systemPrompt;
         this.maxTurns = maxTurns;
+        this.gate = gate;
         for (Tool tool : tools) {
             this.tools.put(tool.spec().name(), tool);
         }
@@ -45,6 +52,9 @@ public final class AgentLoop {
         Tool tool = tools.get(call.name());
         if (tool == null) {
             return "error: unknown tool " + call.name();
+        }
+        if (!gate.allow(tool, call)) {
+            return "error: permission denied";
         }
         try {
             return tool.execute(call.arguments());

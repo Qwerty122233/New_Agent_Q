@@ -114,4 +114,13 @@ class AgentLoopTest {
         List<Message> second = model.received().get(1);
         assertInstanceOf(Message.ToolResult.class, second.get(second.size() - 1));
     }
+    // 测什么：gate 拒绝时，工具不执行，结果变成 permission denied，循环照常继续
+    @Test
+    void deniedToolBecomesAnErrorResult() throws Exception {
+        ScriptedModel model = new ScriptedModel(List.of(call("c1", "echo"), say("ok")));
+        AgentLoop loop = new AgentLoop(model, "sys", List.of(echo()), 5, (tool, call) -> false);
+        assertEquals("ok", loop.run("hi"));
+        Message.ToolResult result = assertInstanceOf(Message.ToolResult.class, loop.messages().get(2));
+        assertEquals("error: permission denied", result.content());
+    }
 }
