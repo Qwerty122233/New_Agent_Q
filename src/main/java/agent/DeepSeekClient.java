@@ -1,5 +1,8 @@
 package agent;
 
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -15,7 +18,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
-// 非流式版本：一次请求拿到完整回复。流式（SSE）是里程碑 2 的内容
+// 流式版本（SSE）：服务器一边生成一边按行吐 data: {...} 块，我们逐行解析。
+// 文本块通过 onText 回调实时交给上层（Main 里就是逐字打印）；tool_call 碎片攒起来最后拼完整。
 public final class DeepSeekClient implements ModelClient {
 
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -29,28 +33,115 @@ public final class DeepSeekClient implements ModelClient {
         this.baseUrl = baseUrl;
         this.model = model;
     }
+
+    // 旧签名保留：不想要实时回调的调用方（AgentLoop、老测试）传个空回调即可
+
+    /**
+     * 这段主要是获取content、OnText、PendingCall
+     * context 模型整理的整段文字回答的存档
+     * onText  每来一小段文字就当场通知（调用回调函数)
+     * pendingCalls 工具调用的碎片收集器列表
+     * @param systemPrompt agent传过来的字符串
+     * @param messages 对话的完整历史
+     * @param tools  工具列表
+     * @return
+     * @throws Exception
+     */
     @Override
     public Message.Assistant complete(String systemPrompt, List<Message> messages, List<ToolSpec> tools) throws Exception {
-        String body = buildRequestBody(systemPrompt, messages, tools);
+        return complete(systemPrompt, messages, tools, chunk -> {
+        });
+    }
+
+    // SSE 版本：模型每吐一个文本块就调一次 onText
+    public Message.Assistant complete(String systemPrompt, List<Message> messages, List<ToolSpec> tools,
+                                      java.util.function.Consumer<String> onText) throws Exception {
+        String body = buildRequestBody(systemPrompt, messages, tools, true);
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/chat/completions"))
                 .timeout(Duration.ofMinutes(2))
                 .header("Content-Type", "application/json")
                 .header("Authorization", "Bearer " + apiKey)
+                .header("Accept", "text/event-stream")
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
-        HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
         if (response.statusCode() >= 400) {
-            String error = response.body();
+            String error = new String(response.body().readAllBytes());
             throw new IllegalStateException("API error " + response.statusCode() + ": "
                     + error.substring(0, Math.min(500, error.length())));
         }
-        return parseResponse(response.body());
+
+        StringBuilder content = new StringBuilder();
+        List<ToolCallAccumulator> pendingCalls = new ArrayList<>();
+
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(response.body(), java.nio.charset.StandardCharsets.UTF_8))) {
+            for (String line = in.readLine(); line != null; line = in.readLine()) {
+                if (!line.startsWith("data:")) {
+                    continue;
+                }
+                String payload = line.substring(5).trim();
+                if (payload.equals("[DONE]")) {
+                    break;
+                }
+                JsonNode chunk = JSON.readTree(payload);
+                JsonNode delta = chunk.path("choices").path(0).path("delta");
+
+                if (delta.path("content").isTextual()) {
+                    String piece = delta.path("content").asText();
+                    content.append(piece);
+                    onText.accept(piece);
+                }
+
+                for (JsonNode call : delta.path("tool_calls")) {
+                    int index = call.path("index").asInt();
+                    while (pendingCalls.size() <= index) {
+                        pendingCalls.add(new ToolCallAccumulator());
+                    }
+                    pendingCalls.get(index).absorb(call);
+                }
+            }
+        }
+
+        List<ToolCall> calls = pendingCalls.stream().map(ToolCallAccumulator::finish).toList();
+        return new Message.Assistant(content.length() == 0 ? null : content.toString(), calls);
+    }
+
+    // 攒一个 tool_call 的碎片：id/name 通常只来一次，arguments 是多次到来的字符串片段
+    private static final class ToolCallAccumulator {
+        String id;
+        String name;
+        final StringBuilder arguments = new StringBuilder();
+
+        void absorb(JsonNode call) {
+            if (call.path("id").isTextual()) {
+                id = call.path("id").asText();
+            }
+            JsonNode fn = call.path("function");
+            if (fn.path("name").isTextual()) {
+                name = fn.path("name").asText();
+            }
+            if (fn.path("arguments").isTextual()) {
+                arguments.append(fn.path("arguments").asText());
+            }
+        }
+
+        ToolCall finish() {
+            return new ToolCall(id, name, arguments.toString());
+        }
     }
 
     // 包私有方法，不联网也能测：把消息列表和工具列表拼成 API 要的 JSON 字符串
     String buildRequestBody(String systemPrompt, List<Message> messages, List<ToolSpec> tools) throws Exception {
+        return buildRequestBody(systemPrompt, messages, tools, false);
+    }
+
+    // stream=true 时响应变成 SSE 行流；false 是老的一次性 JSON（留给测试和非流式场景）
+    String buildRequestBody(String systemPrompt, List<Message> messages, List<ToolSpec> tools, boolean stream) throws Exception {
         ObjectNode root = JSON.createObjectNode();
         root.put("model", model);
+        if (stream) {
+            root.put("stream", true);
+        }
 
         ArrayNode msgs = root.putArray("messages");
         ObjectNode system = msgs.addObject();

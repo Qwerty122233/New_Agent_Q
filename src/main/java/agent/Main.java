@@ -39,7 +39,7 @@ public final class Main {
             }
         };
 
-        AgentLoop loop = new AgentLoop(model, systemPrompt(root), tools, MAX_TURNS, gate);
+        AgentLoop loop = new AgentLoop(model, systemPrompt(root), tools, MAX_TURNS, gate, System.out::print);
         System.out.println("输入 exit 退出");
 
         while (true) {
@@ -49,10 +49,11 @@ public final class Main {
             if (line.isBlank()) continue;
 
             int before = loop.messages().size();
+            System.out.print("agent> ");
             String answer = loop.run(line);
+            System.out.println();
 
             printTrace(loop.messages().subList(before, loop.messages().size()));
-            System.out.println("agent> " + answer);
         }
     }
 

@@ -11,6 +11,7 @@ public final class AgentLoop {
     private final String systemPrompt;
     private final int maxTurns;
     private final PermissionGate gate;
+    private final java.util.function.Consumer<String> onText;
     private final Map<String, Tool> tools = new LinkedHashMap<>();
     private final List<ToolSpec> specs;
     private final List<Message> messages = new ArrayList<>();
@@ -19,10 +20,17 @@ public final class AgentLoop {
         this(model, systemPrompt, tools, maxTurns, (tool, call) -> true);
     }
     public AgentLoop(ModelClient model, String systemPrompt, List<Tool> tools, int maxTurns, PermissionGate gate) {
+        this(model, systemPrompt, tools, maxTurns, gate, chunk -> {
+        });
+    }
+
+    public AgentLoop(ModelClient model, String systemPrompt, List<Tool> tools, int maxTurns,
+                     PermissionGate gate, java.util.function.Consumer<String> onText) {
         this.model = model;
         this.systemPrompt = systemPrompt;
         this.maxTurns = maxTurns;
         this.gate = gate;
+        this.onText = onText;
         for (Tool tool : tools) {
             this.tools.put(tool.spec().name(), tool);
         }
@@ -36,7 +44,7 @@ public final class AgentLoop {
     public String run(String userInput) throws Exception {
         messages.add(new Message.User(userInput));
         for (int turn = 1; turn <= maxTurns; turn++) {
-            Message.Assistant assistant = model.complete(systemPrompt, messages, specs);
+            Message.Assistant assistant = model.complete(systemPrompt, messages, specs, onText);
             messages.add(assistant);
             if (assistant.toolCalls().isEmpty()) {
                 return assistant.content();
