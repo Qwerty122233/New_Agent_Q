@@ -40,6 +40,14 @@ public final class Main {
         };
 
         AgentLoop loop = new AgentLoop(model, systemPrompt(root), tools, MAX_TURNS, gate, System.out::print);
+
+        SessionStore store = new SessionStore(Path.of("session.jsonl"));//在指定文件下面存档
+        List<Message> history = store.load();//所有的历史
+        if (!history.isEmpty()) { //如果是第一次就不。。。
+            loop.restore(history);//把历史塞进AgentLoop的消息列表，模型下次调用就能看到前文
+            System.out.println("已恢复上次会话（" + history.size() + " 条消息）");
+        }
+
         System.out.println("输入 exit 退出");
 
         while (true) {
@@ -47,13 +55,15 @@ public final class Main {
             String line = in.readLine();
             if (line == null || line.equals("exit")) break;
             if (line.isBlank()) continue;
-
             int before = loop.messages().size();
             System.out.print("agent> ");
             String answer = loop.run(line);
             System.out.println();
-
-            printTrace(loop.messages().subList(before, loop.messages().size()));
+            List<Message> newMessages = loop.messages().subList(before, loop.messages().size());
+            printTrace(newMessages);
+            for (Message m : newMessages) {
+                store.append(m);
+            }
         }
     }
 
@@ -67,8 +77,9 @@ public final class Main {
                 + "Inspect before answering; never claim something you did not verify. "
                 + "Reply in the same language as the user.";
     }
-
+    //打印过程
     private static void printTrace(List<Message> messages) {
+        System.out.println("------------------下面是调用printTrace----------------");
         for (Message message : messages) {
             switch (message) {
                 case Message.Assistant a -> {

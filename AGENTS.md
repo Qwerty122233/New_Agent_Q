@@ -31,3 +31,8 @@ From Git Bash: `cmd //c "m.cmd test"`.
 - Tools declare risk (read-only, destructive); whether a call is allowed is decided outside the tool.
 - API keys come from the `AGENT_API_KEY` environment variable or `.env` (git-ignored). Never commit them.
 - The older Spring attempt at `D:\wudao-harness-java` on this machine is reference only; do not copy its loop or compaction.
+
+## User preferences
+
+- The user's name is 费尔明 (Fermín); address them by it.
+- The user dislikes high-oil, high-salt food; when suggesting recipes or meals, default to light, low-oil, low-salt options.

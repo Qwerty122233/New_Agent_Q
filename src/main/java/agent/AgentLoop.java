@@ -41,6 +41,12 @@ public final class AgentLoop {
         return List.copyOf(messages);
     }
 
+    // 把一批历史消息塞回会话开头——resume（恢复上次会话）用。
+    // 恢复后模型看到完整前文，"记得"上次聊过什么。
+    public void restore(List<Message> history) {
+        messages.addAll(history);
+    }
+
     public String run(String userInput) throws Exception {
         messages.add(new Message.User(userInput));
         for (int turn = 1; turn <= maxTurns; turn++) {

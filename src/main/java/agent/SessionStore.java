@@ -1,0 +1,124 @@
+package agent;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+// 会话持久化：每条消息追加一行 JSON（JSONL 格式）到文件。
+// 一行一条、只增不改——崩溃也最多损失最后半行，不会毁掉整个会话。
+public final class SessionStore {
+
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    private final Path file;
+
+    public SessionStore(Path file) {
+        this.file = file;
+    }
+
+    // 把一条信息序列化成一条JSON，追加到会话文件末尾，操作系统写这点东西是毫秒级的
+    public void append(Message message) throws IOException {
+        if (file.getParent() != null) {
+            Files.createDirectories(file.getParent());
+        }
+        Files.writeString(file, toLine(message) + "\n",
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    }
+
+    // 读回全部消息。某一行解析失败就跳过（容忍崩溃时写了一半的坏行），
+    // 但不能让一行坏数据毁掉整个会话。
+    public List<Message> load() {
+        List<Message> messages = new ArrayList<>();
+        if (!Files.isRegularFile(file)) {
+            return messages;
+        }
+        try {
+            for (String line : Files.readAllLines(file)) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                try {
+                    messages.add(fromLine(line));
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (IOException e) {
+            return messages;
+        }
+        return messages;
+    }
+
+    // ========== 序列化：Message → 一行 JSON ==========
+
+    // 包私有，方便测试。三种消息各一种格式：
+    //   user        {"type":"user","content":"..."}
+    //   assistant   {"type":"assistant","content":"...","toolCalls":[{"id","name","arguments"}]}
+    //   tool_result {"type":"tool_result","toolCallId":"...","content":"..."}
+    //进的是Java对象   出的是Json字符串
+    String toLine(Message message) {
+        ObjectNode node = JSON.createObjectNode();
+        switch (message) {
+            case Message.User u -> {
+                node.put("type", "user");
+                node.put("content", u.content());
+            }
+            case Message.Assistant a -> {
+                node.put("type", "assistant");
+                if (a.content() != null) {
+                    node.put("content", a.content());
+                }
+                if (!a.toolCalls().isEmpty()) {
+                    ArrayNode calls = node.putArray("toolCalls");
+                    for (ToolCall call : a.toolCalls()) {
+                        ObjectNode c = calls.addObject();
+                        c.put("id", call.id());
+                        c.put("name", call.name());
+                        c.put("arguments", call.arguments());
+                    }
+                }
+            }
+            case Message.ToolResult t -> {
+                node.put("type", "tool_result");
+                node.put("toolCallId", t.toolCallId());
+                node.put("content", t.content());
+            }
+        }
+        return node.toString();
+    }
+
+    // ========== 反序列化：一行 JSON → Message ==========
+
+    Message fromLine(String line) throws Exception {
+        JsonNode node = JSON.readTree(line);
+        String type = node.path("type").asText("");
+        switch (type) {
+            case "user":
+                return new Message.User(node.path("content").asText());
+            case "assistant": {
+                String content = node.path("content").isTextual() ? node.path("content").asText() : null;
+                List<ToolCall> calls = new ArrayList<>();
+                for (JsonNode c : node.path("toolCalls")) {
+                    calls.add(new ToolCall(
+                            c.path("id").asText(),
+                            c.path("name").asText(),
+                            c.path("arguments").asText()));
+                }
+                return new Message.Assistant(content, calls);
+            }
+            case "tool_result":
+                return new Message.ToolResult(
+                        node.path("toolCallId").asText(),
+                        node.path("content").asText());
+            default:
+                throw new IllegalArgumentException("unknown message type: " + type);
+        }
+    }
+}
