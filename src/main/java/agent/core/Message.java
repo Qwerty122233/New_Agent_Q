@@ -1,4 +1,4 @@
-package agent;
+package agent.core;
 import  java.util.List;
 
 public sealed interface Message {

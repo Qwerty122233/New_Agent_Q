@@ -1,4 +1,7 @@
-package agent;
+package agent.core;
+
+import agent.model.ModelClient;
+import agent.tool.Tool;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;

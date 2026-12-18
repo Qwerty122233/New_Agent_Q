@@ -1,5 +1,14 @@
 package agent;
 
+import agent.core.AgentLoop;
+import agent.core.Message;
+import agent.core.PermissionGate;
+import agent.core.ToolCall;
+import agent.model.DeepSeekClient;
+import agent.model.ModelClient;
+import agent.store.SessionStore;
+import agent.tool.*;
+
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.file.Path;

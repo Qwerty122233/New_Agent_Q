@@ -1,4 +1,7 @@
-package agent;
+package agent.model;
+
+import agent.core.Message;
+import agent.core.ToolSpec;
 
 import java.util.List;
 

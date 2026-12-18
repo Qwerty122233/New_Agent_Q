@@ -1,4 +1,8 @@
-package agent;
+package agent.model;
+
+import agent.core.Message;
+import agent.core.ToolCall;
+import agent.core.ToolSpec;
 
 import java.io.BufferedReader;
 import java.io.InputStream;

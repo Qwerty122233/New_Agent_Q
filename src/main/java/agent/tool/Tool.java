@@ -1,4 +1,6 @@
-package agent;
+package agent.tool;
+
+import agent.core.ToolSpec;
 
 public interface Tool {
 

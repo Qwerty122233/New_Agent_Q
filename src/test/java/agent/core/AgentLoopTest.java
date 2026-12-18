@@ -1,4 +1,7 @@
-package agent;
+package agent.core;
+
+import agent.model.ScriptedModel;
+import agent.tool.Tool;
 
 import org.junit.jupiter.api.Test;
 

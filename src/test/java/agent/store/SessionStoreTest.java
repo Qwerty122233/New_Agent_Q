@@ -1,4 +1,7 @@
-package agent;
+package agent.store;
+
+import agent.core.Message;
+import agent.core.ToolCall;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;

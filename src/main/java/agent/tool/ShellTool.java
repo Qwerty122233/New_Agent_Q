@@ -1,4 +1,6 @@
-package agent;
+package agent.tool;
+
+import agent.core.ToolSpec;
 
 import java.io.IOException;
 import java.nio.charset.Charset;

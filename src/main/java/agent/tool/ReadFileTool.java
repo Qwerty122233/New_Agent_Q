@@ -1,4 +1,6 @@
-package agent;
+package agent.tool;
+
+import agent.core.ToolSpec;
 
 import java.nio.file.Files;
 import java.nio.file.Path;

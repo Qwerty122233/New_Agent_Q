@@ -1,4 +1,8 @@
-package agent;
+package agent.model;
+
+import agent.core.Message;
+import agent.core.ToolCall;
+import agent.core.ToolSpec;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;

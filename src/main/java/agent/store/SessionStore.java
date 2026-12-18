@@ -1,4 +1,7 @@
-package agent;
+package agent.store;
+
+import agent.core.Message;
+import agent.core.ToolCall;
 
 import java.io.IOException;
 import java.nio.file.Files;

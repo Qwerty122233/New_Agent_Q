@@ -1,4 +1,4 @@
-package agent;
+package agent.core;
 
 public record ToolCall(String id, String name, String arguments) {
 }
