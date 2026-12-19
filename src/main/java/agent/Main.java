@@ -1,6 +1,7 @@
 package agent;
 
 import agent.core.AgentLoop;
+import agent.core.Compactor;
 import agent.core.Message;
 import agent.core.PermissionGate;
 import agent.core.ToolCall;
@@ -48,7 +49,8 @@ public final class Main {
             }
         };
 
-        AgentLoop loop = new AgentLoop(model, systemPrompt(root), tools, MAX_TURNS, gate, System.out::print);
+        AgentLoop loop = new AgentLoop(model, systemPrompt(root), tools, MAX_TURNS, gate, System.out::print,
+                new Compactor(4000, 30));
 
         SessionStore store = new SessionStore(Path.of("session.jsonl"));//在指定文件下面存档
         List<Message> history = store.load();//所有的历史

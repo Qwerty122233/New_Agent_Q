@@ -126,4 +126,28 @@ class AgentLoopTest {
         Message.ToolResult result = assertInstanceOf(Message.ToolResult.class, loop.messages().get(2));
         assertEquals("error: permission denied", result.content());
     }
+
+    // 测什么：配了 Compactor 时，模型收到的是压缩后的投影，但账本里还是完整内容
+    @Test
+    void modelSeesCompactedProjectionButLedgerStaysIntact() throws Exception {
+        ScriptedModel model = new ScriptedModel(List.of(say("ok")));
+        AgentLoop loop = new AgentLoop(model, "sys", List.of(echo()), 5, (tool, call) -> true, chunk -> {
+        }, new Compactor(100, 0));
+
+        String longOutput = "x".repeat(500);
+        loop.restore(List.of(
+                new Message.User("earlier"),
+                new Message.Assistant("", List.of(new ToolCall("c1", "echo", "{}"))),
+                new Message.ToolResult("c1", longOutput),
+                say("done earlier")));
+
+        loop.run("hi");
+
+        List<Message> received = model.received().get(0);
+        Message.ToolResult projected = (Message.ToolResult) received.get(2);
+        assertTrue(projected.content().contains("chars omitted"));
+
+        Message.ToolResult ledger = (Message.ToolResult) loop.messages().get(2);
+        assertEquals(500, ledger.content().length());
+    }
 }
