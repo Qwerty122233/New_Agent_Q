@@ -27,15 +27,24 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 public final class DeepSeekClient implements ModelClient {
 
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final int MAX_ATTEMPTS = 4;   // 最多试 4 次（1 次原始 + 3 次重试）
 
     private final String apiKey;
     private final String baseUrl; //https://api.deepseek.com
     private final String model;  //例如 deepseek-chat
+    private final long backoffBaseMs;   // 退避基数：第 n 次重试前等 backoffBaseMs << (n-1) 毫秒
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(20)).build();
+
     public DeepSeekClient(String apiKey, String baseUrl, String model) {
+        this(apiKey, baseUrl, model, 1000);
+    }
+
+    // 包私有构造器：测试传几毫秒的基数，免得重试测试真的等上好几秒
+    DeepSeekClient(String apiKey, String baseUrl, String model, long backoffBaseMs) {
         this.apiKey = apiKey;
         this.baseUrl = baseUrl;
         this.model = model;
+        this.backoffBaseMs = backoffBaseMs;
     }
 
     // 旧签名保留：不想要实时回调的调用方（AgentLoop、老测试）传个空回调即可
@@ -57,9 +66,30 @@ public final class DeepSeekClient implements ModelClient {
         });
     }
 
-    // SSE 版本：模型每吐一个文本块就调一次 onText
+    // SSE 版本：模型每吐一个文本块就调一次 onText。
+    // 这一层带重试：429/5xx/网络错误按指数退避重试，硬错误（4xx 其他）立刻抛。
     public Message.Assistant complete(String systemPrompt, List<Message> messages, List<ToolSpec> tools,
                                       java.util.function.Consumer<String> onText) throws Exception {
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            try {
+                return completeOnce(systemPrompt, messages, tools, onText);
+            } catch (ApiException e) {
+                if (!e.retryable() || attempt == MAX_ATTEMPTS) {
+                    throw e;
+                }
+            } catch (java.io.IOException e) {
+                if (attempt == MAX_ATTEMPTS) {
+                    throw e;
+                }
+            }
+            Thread.sleep(backoffBaseMs << (attempt - 1));
+        }
+        throw new IllegalStateException("unreachable");
+    }
+
+    // 单次尝试：发一次请求、读一次流。失败抛异常，由上面的重试层决定要不要再来。
+    private Message.Assistant completeOnce(String systemPrompt, List<Message> messages, List<ToolSpec> tools,
+                                           java.util.function.Consumer<String> onText) throws Exception {
         String body = buildRequestBody(systemPrompt, messages, tools, true);
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/chat/completions"))
                 .timeout(Duration.ofMinutes(2))
@@ -71,8 +101,8 @@ public final class DeepSeekClient implements ModelClient {
         HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
         if (response.statusCode() >= 400) {
             String error = new String(response.body().readAllBytes());
-            throw new IllegalStateException("API error " + response.statusCode() + ": "
-                    + error.substring(0, Math.min(500, error.length())));
+            throw new ApiException(response.statusCode(),
+                    error.substring(0, Math.min(500, error.length())));
         }
 
         StringBuilder content = new StringBuilder();
@@ -108,6 +138,20 @@ public final class DeepSeekClient implements ModelClient {
 
         List<ToolCall> calls = pendingCalls.stream().map(ToolCallAccumulator::finish).toList();
         return new Message.Assistant(content.length() == 0 ? null : content.toString(), calls);
+    }
+
+    // API 返回的 HTTP 错误，带状态码——重试层靠它判断"要不要再来一次"
+    private static final class ApiException extends RuntimeException {
+        final int statusCode;
+
+        ApiException(int statusCode, String body) {
+            super("API error " + statusCode + ": " + body);
+            this.statusCode = statusCode;
+        }
+
+        boolean retryable() {
+            return statusCode == 429 || statusCode >= 500;
+        }
     }
 
     // 攒一个 tool_call 的碎片：id/name 通常只来一次，arguments 是多次到来的字符串片段
