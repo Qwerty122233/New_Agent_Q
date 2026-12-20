@@ -25,6 +25,19 @@ From Git Bash: `cmd //c "m.cmd test"`.
 3. JSONL sessions, crash repair, resume
 4. Compaction ladder, byte-stable request serialization, cache hit tracking
 
+## Plan: summary as a ledger record (L2 redesign, modeled on pi / opencode / Claude Code)
+
+Summarizing on every turn is wasteful; mainstream agents compact once when a token threshold is crossed and persist the result. Design:
+
+- The ledger gets a 4th record, `Message.Summary(text, keepLast)`, appended at the moment of compaction. `keepLast` = how many messages right before it are kept verbatim (relative count on purpose: `SessionStore.load` skips corrupt lines, so absolute indexes would drift).
+- Projection (what the model sees) = latest Summary as a User message + the last `keepLast` messages before it + everything after it. The ledger itself is never edited.
+- Trigger: estimated tokens (chars / 4) of the projection exceed a threshold. Cut point is chosen by a recent-token budget, aligned to a User boundary, never splitting a tool_call/tool_result pair.
+- Later compactions send the previous summary plus the new messages with an update prompt (preserve old info, add new progress). Failure never crashes the loop: skip and carry on.
+- L1 (tool-result truncation) keeps running every turn; it is cheap.
+- Known simplifications: a single round larger than the budget cannot be split (compaction is skipped); no circuit breaker for repeated summary failures; no file-operation tracking.
+
+Steps: 1 Summary record + SessionStore, 2 pure project(), 3 token estimate, 4 cut selection, 5 summarizer prompts, 6 wire into AgentLoop, 7 resume check, 8 Main wiring + remove the old per-turn L2 from `Compactor`.
+
 ## Conventions
 
 - The loop must not depend on any provider, UI or persistence class; it sees only interfaces.

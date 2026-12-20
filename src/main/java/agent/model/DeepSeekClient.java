@@ -223,6 +223,11 @@ public final class DeepSeekClient implements ModelClient {
                     m.put("tool_call_id", t.toolCallId());
                     m.put("content", t.content());
                 }
+                case Message.Summary s -> {
+                    // 压缩记录不该原样出现在 API 请求里——投影时它会被换成 User 消息。
+                    // 走到这说明 AgentLoop 的投影逻辑漏了它，是程序错误，直接炸出来好查。
+                    throw new IllegalStateException("raw Summary record must not reach the API");
+                }
             }
         }
 

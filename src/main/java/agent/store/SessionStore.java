@@ -20,9 +20,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 public final class SessionStore {
 
     private static final ObjectMapper JSON = new ObjectMapper();
-
     private final Path file;
-
     public SessionStore(Path file) {
         this.file = file;
     }
@@ -93,6 +91,11 @@ public final class SessionStore {
                 node.put("toolCallId", t.toolCallId());
                 node.put("content", t.content());
             }
+            case Message.Summary s -> {
+                node.put("type", "summary");
+                node.put("text", s.text());
+                node.put("keepLast", s.keepLast());
+            }
         }
         return node.toString();
     }
@@ -120,6 +123,10 @@ public final class SessionStore {
                 return new Message.ToolResult(
                         node.path("toolCallId").asText(),
                         node.path("content").asText());
+            case "summary":
+                return new Message.Summary(
+                        node.path("text").asText(),
+                        node.path("keepLast").asInt());
             default:
                 throw new IllegalArgumentException("unknown message type: " + type);
         }

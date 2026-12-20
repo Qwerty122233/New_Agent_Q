@@ -29,6 +29,7 @@ class MessageTest {
         assertEquals("user", kind(new Message.User("hi")));
         assertEquals("assistant", kind(new Message.Assistant("ok", null)));
         assertEquals("tool", kind(new Message.ToolResult("c1", "done")));
+        assertEquals("summary", kind(new Message.Summary("摘要", 8)));
     }
 
     private static String kind(Message message) {
@@ -36,6 +37,7 @@ class MessageTest {
             case Message.User u -> "user";
             case Message.Assistant a -> "assistant";
             case Message.ToolResult t -> "tool";
+            case Message.Summary s -> "summary";
         };
     }
 }

@@ -15,9 +15,16 @@ public sealed interface Message {
     }
     record ToolResult(String toolCallId, String content) implements Message {
     }
+
+    // 压缩记录：压缩发生的那一刻追加到账本末尾。
+    // text 是摘要正文；keepLast 是"在我之前的最后几条消息保留原文"（相对计数，不怕文件里有坏行导致下标错位）。
+    // 它不是对话内容，不会原样发给模型——投影时才被换成一条 User 消息。
+    record Summary(String text, int keepLast) implements Message {
+    }
 }
-/***对话里面的一条记录的类型   只允许三种
+/***账本里的一条记录的类型   只允许四种
  * 1.User 用户说的话
  * 2.Assistant 模型的回复，包括文本和零到多个工具调用
  * 3.ToolResult  我们程序执行完工具后的结果
+ * 4.Summary  压缩记录：旧对话的摘要 + 保留段长度
  */

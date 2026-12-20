@@ -99,6 +99,7 @@ public final class Main {
                     }
                 }
                 case Message.ToolResult t -> System.out.println("  <- 结果 " + preview(t.content()));
+                case Message.Summary s -> System.out.println("  == 压缩摘要 " + preview(s.text()));
                 case Message.User u -> {
                 }
             }
