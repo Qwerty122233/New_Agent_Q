@@ -60,6 +60,9 @@ public final class ShellTool implements Tool {
         if (!finished) {
             process.descendants().forEach(ProcessHandle::destroyForcibly);
             process.destroyForcibly();
+            // destroyForcibly 只是发出终止信号（异步），进程不一定立刻死。
+            // 不死透就返回的话，它还占着工作目录/文件句柄——等它真正退出再走。
+            process.waitFor(2, TimeUnit.SECONDS);
             return "error: timed out after " + timeout.toSeconds() + "s";
         }
 
