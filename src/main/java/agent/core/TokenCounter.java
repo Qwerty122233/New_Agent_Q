@@ -17,10 +17,16 @@ public final class TokenCounter {
 
     // 估算一批消息大概多少 token：每条消息按它的文本内容字符数累加，除以 4，向上取整
     public static int estimateTokens(List<Message> messages) {
-        int chars = 0;
+        int total = 0;
         for (Message m : messages) {
-            chars += charsOf(m);
+            total += estimateTokens(m);
         }
+        return total;
+    }
+
+    // 估算单条消息的 token：字符数 / 4 向上取整
+    public static int estimateTokens(Message m) {
+        int chars = charsOf(m);
         return (chars + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN;
     }
 
