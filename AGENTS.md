@@ -49,3 +49,7 @@ Steps: 1 Summary record + SessionStore, 2 pure project(), 3 token estimate, 4 cu
 
 - The user's name is 费尔明 (Fermín); address them by it.
 - The user dislikes high-oil, high-salt food; when suggesting recipes or meals, default to light, low-oil, low-salt options.
+
+## Feature design references
+
+- When designing new features, reference the implementations of pi (pi-mono), opencode, and Claude Code first; prefer their proven designs over inventing our own.

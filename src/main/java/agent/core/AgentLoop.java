@@ -16,6 +16,10 @@ public final class AgentLoop {
     private final PermissionGate gate;
     private final java.util.function.Consumer<String> onText;
     private final Compactor compactor;
+    private final Summarizer summarizer;      // null = 关闭事件式压缩
+    private final int contextWindow;          // 模型上下文窗口（token）
+    private final int reserveTokens;          // 触发线预留缓冲（token）
+    private final int keepRecentTokens;       // 压缩时保留最近多少 token 的原文
     private final Map<String, Tool> tools = new LinkedHashMap<>();
     private final List<ToolSpec> specs;
     private final List<Message> messages = new ArrayList<>();
@@ -35,12 +39,24 @@ public final class AgentLoop {
 
     public AgentLoop(ModelClient model, String systemPrompt, List<Tool> tools, int maxTurns,
                      PermissionGate gate, java.util.function.Consumer<String> onText, Compactor compactor) {
+        this(model, systemPrompt, tools, maxTurns, gate, onText, compactor, null, 0, 0, 0);
+    }
+
+    // 完整构造：compactor 负责每轮的 L1/L3 保险；summarizer 负责事件式压缩（null 关闭）。
+    // 后三个 int 是压缩配置：窗口、预留、保留预算。
+    public AgentLoop(ModelClient model, String systemPrompt, List<Tool> tools, int maxTurns,
+                     PermissionGate gate, java.util.function.Consumer<String> onText, Compactor compactor,
+                     Summarizer summarizer, int contextWindow, int reserveTokens, int keepRecentTokens) {
         this.model = model;
         this.systemPrompt = systemPrompt;
         this.maxTurns = maxTurns;
         this.gate = gate;
         this.onText = onText;
         this.compactor = compactor;
+        this.summarizer = summarizer;
+        this.contextWindow = contextWindow;
+        this.reserveTokens = reserveTokens;
+        this.keepRecentTokens = keepRecentTokens;
         for (Tool tool : tools) {
             this.tools.put(tool.spec().name(), tool);
         }
@@ -72,9 +88,60 @@ public final class AgentLoop {
         throw new IllegalStateException("max turns exceeded");
     }
 
-    // 发给模型的投影：配了压缩器就压缩副本，账本 messages 本体永远不动
+    // 发给模型的投影。两层压缩协作：
+    //   事件式（新）：超阈值时往账本追加一条 Summary——一次性事件，持久化、resume 后不重演
+    //   Compactor（旧）：每轮对投影做 L1/L3——无状态保险，账本不动
+    // 账本 messages 本体只增不减（Summary 也是"增"）。
     private List<Message> projectMessages() {
-        return compactor == null ? messages : compactor.compact(messages);
+        List<Message> projection = baseProjection();
+        if (summarizer == null
+                || !TokenCounter.shouldCompact(TokenCounter.estimateTokens(projection), contextWindow, reserveTokens)) {//如果不用压缩就不压
+            return projection;
+        }
+        tryCompact(projection);
+        return baseProjection();
+    }
+
+    // 账本 → 投影，再过旧压缩器的 L1/L3 保险。压缩事件前后各算一次，所以单独抽出来。
+    private List<Message> baseProjection() {
+        List<Message> projection = ContextProjector.project(messages);
+        return compactor == null ? projection : compactor.compact(projection);
+    }
+
+    // 尝试执行一次压缩事件：选切口 → 摘要 → 往账本追加 Summary。
+    // 任何一步不行就静默放弃（本轮用未压缩的投影），绝不搞崩主流程。
+    private void tryCompact(List<Message> projection) {
+        int cut = CutPointFinder.findKeptStart(projection, keepRecentTokens);
+        if (cut <= 0) {
+            return;
+        }
+        String text;
+        try {
+            text = summarizer.summarize(projection.subList(0, cut));
+        } catch (Exception e) {
+            return;
+        }
+        int keepLast = countLedgerKeepLast(projection.size() - cut);
+        messages.add(new Message.Summary(text, keepLast));
+    }
+
+    // 把"投影里保留的消息条数 n"换算成"账本的 keepLast"。
+    // 保留段在账本里可能夹着旧 Summary 记录（占位但不算内容），
+    // 所以从账本尾部往回走，数够 n 条非 Summary 消息为止，
+    // 走过的步数（含 Summary 占位）才是 keepLast。
+    private int countLedgerKeepLast(int n) {
+        int i = messages.size() - 1;
+        int seen = 0;
+        while (i >= 0) {
+            if (!(messages.get(i) instanceof Message.Summary)) {
+                seen++;
+            }
+            if (seen == n) {
+                break;
+            }
+            i--;
+        }
+        return messages.size() - i;
     }
 
     private String runTool(ToolCall call) {

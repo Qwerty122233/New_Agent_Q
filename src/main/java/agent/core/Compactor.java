@@ -78,7 +78,7 @@ public final class Compactor {
     }
 
     // L2/L3：消息太多时，只保留最近 maxRounds 轮，在 User 边界切。
-    // 有 summarizer 时，被切掉的旧轮次先送去浓缩成摘要，摘要作为一条 User 消息放回切口处；
+    // 有 summarizer 时，被切掉的旧轮次先送去浓缩成摘要，摘要作为一条 User 消息放回切口处；L2
     // 没有 summarizer 或摘要失败，就静默丢弃（纯 L3 行为）。
     private List<Message> keepRecentRounds(List<Message> messages) {
         if (maxRounds <= 0) {

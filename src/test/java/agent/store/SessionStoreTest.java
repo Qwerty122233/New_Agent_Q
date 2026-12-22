@@ -91,13 +91,10 @@ class SessionStoreTest {
     @Test
     void summaryRoundTrip() throws Exception {
         SessionStore store = new SessionStore(sessionFile());
-
         // 真实摘要是多行的、带引号和反斜杠——故意用这种文本，验证 JSON 转义没把一行拆成多行
         String text = "## Goal\n用户要做一个 Java agent，\"压缩阶梯\"已完成\n路径 C:\\work\\a.txt";
         store.append(new Message.Summary(text, 8));
-
         List<Message> messages = store.load();
-
         assertEquals(1, messages.size());
         Message.Summary summary = assertInstanceOf(Message.Summary.class, messages.get(0));
         assertEquals(text, summary.text());

@@ -135,9 +135,7 @@ class ContextProjectorTest {
                 new Message.Summary("摘要", 2),
                 user("第2轮")));
         int sizeBefore = ledger.size();
-
         ContextProjector.project(ledger);
-
         assertEquals(sizeBefore, ledger.size());
         assertInstanceOf(Message.Summary.class, ledger.get(2));   // Summary 还在原下标
     }

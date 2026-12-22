@@ -17,7 +17,7 @@ public final class CutPointFinder {
 
     private CutPointFinder() {
     }
-
+    //算从投影的第几条开始保留原文
     public static int findKeptStart(List<Message> projection, int keepRecentTokens) {
         int acc = 0;
         int i = -1;

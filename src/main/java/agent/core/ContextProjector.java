@@ -19,7 +19,7 @@ public final class ContextProjector {
 
     private ContextProjector() {
     }
-
+    //把账本转化为投影
     public static List<Message> project(List<Message> ledger) {
         int summaryIndex = -1;
         for (int i = ledger.size() - 1; i >= 0; i--) {
