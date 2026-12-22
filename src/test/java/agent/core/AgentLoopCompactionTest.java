@@ -2,8 +2,11 @@ package agent.core;
 
 import agent.model.ModelClient;
 import agent.model.ScriptedModel;
+import agent.store.SessionStore;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -127,5 +130,22 @@ class AgentLoopCompactionTest {
         List<Message> projection = ContextProjector.project(loop.messages());
         assertTrue(projection.stream().anyMatch(
                 m -> m instanceof Message.User u && u.content().equals("c".repeat(40))));
+    }
+
+    // 测什么：压缩事件持久化后，模拟重启——加载的账本认得 Summary，
+    //         不重复摘要，模型直接看到压缩后的投影
+    @Test
+    void resumeDoesNotResummarize(@TempDir Path tempDir) throws Exception {
+        // TODO 8: 进程 1：
+        //           loop1 用 TODO 4 同款数据触发压缩（50/10/10，4 条 40 字符消息 + run）
+        //           把 loop1.messages() 全部 append 进 SessionStore（简化版 Main 的 diff 落盘）
+        //           此时 summarizerModel1.calls() == 1
+        //         进程 2（模拟重启）：
+        //           新 SessionStore 读同一文件 → load()
+        //           断言：读回的账本里有 Summary 记录（roundtrip 没丢）
+        //           新 loop2（新 summarizerModel2，剧本 say("二次摘要")）restore 后 run("再聊一句")
+        //           断言 1：summarizerModel2.calls() == 0（没有重新摘要！）
+        //           断言 2：主模型 2 收到的第一条 content 以 "[早前对话摘要]" 开头
+        //         提示：压缩后投影约 26 token，再加一条短消息也不到触发线 40，所以不该再压缩
     }
 }
