@@ -136,16 +136,35 @@ class AgentLoopCompactionTest {
     //         不重复摘要，模型直接看到压缩后的投影
     @Test
     void resumeDoesNotResummarize(@TempDir Path tempDir) throws Exception {
-        // TODO 8: 进程 1：
-        //           loop1 用 TODO 4 同款数据触发压缩（50/10/10，4 条 40 字符消息 + run）
-        //           把 loop1.messages() 全部 append 进 SessionStore（简化版 Main 的 diff 落盘）
-        //           此时 summarizerModel1.calls() == 1
-        //         进程 2（模拟重启）：
-        //           新 SessionStore 读同一文件 → load()
-        //           断言：读回的账本里有 Summary 记录（roundtrip 没丢）
-        //           新 loop2（新 summarizerModel2，剧本 say("二次摘要")）restore 后 run("再聊一句")
-        //           断言 1：summarizerModel2.calls() == 0（没有重新摘要！）
-        //           断言 2：主模型 2 收到的第一条 content 以 "[早前对话摘要]" 开头
-        //         提示：压缩后投影约 26 token，再加一条短消息也不到触发线 40，所以不该再压缩
+        // ---------- 进程 1：触发压缩，落盘 ----------
+        ScriptedModel mainModel1 = new ScriptedModel(List.of(say("答1")));
+        ScriptedModel summarizerModel1 = new ScriptedModel(List.of(say("## 目标\n测试摘要")));
+        AgentLoop loop1 = loopWithCompaction(mainModel1, summarizerModel1, 50, 10, 10);
+        loop1.restore(List.of(
+                user("x".repeat(40)), say("y".repeat(40)),
+                user("z".repeat(40)), say("w".repeat(40))));
+        loop1.run("新的问题");
+        assertEquals(1, summarizerModel1.calls());
+
+        Path sessionFile = tempDir.resolve("session.jsonl");
+        SessionStore store1 = new SessionStore(sessionFile);
+        for (Message m : loop1.messages()) {
+            store1.append(m);
+        }
+
+        // ---------- 进程 2：模拟重启，加载，继续聊 ----------
+        List<Message> history = new SessionStore(sessionFile).load();
+        assertTrue(history.stream().anyMatch(m -> m instanceof Message.Summary));
+
+        ScriptedModel mainModel2 = new ScriptedModel(List.of(say("答2")));
+        ScriptedModel summarizerModel2 = new ScriptedModel(List.of(say("二次摘要")));
+        AgentLoop loop2 = loopWithCompaction(mainModel2, summarizerModel2, 50, 10, 10);
+        loop2.restore(history);
+        String answer = loop2.run("再聊一句");
+
+        assertEquals("答2", answer);
+        assertEquals(0, summarizerModel2.calls());
+        List<Message> lastCall = mainModel2.received().get(mainModel2.received().size() - 1);
+        assertTrue(((Message.User) lastCall.get(0)).content().startsWith("[早前对话摘要]"));
     }
 }
