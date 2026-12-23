@@ -2,11 +2,14 @@ package agent;
 
 import agent.core.AgentLoop;
 import agent.core.Compactor;
+import agent.core.LoopEvent;
 import agent.core.Message;
 import agent.core.PermissionGate;
-import agent.core.ToolCall;
+import agent.core.Summarizer;
+import agent.core.Terminal;
 import agent.model.DeepSeekClient;
 import agent.model.ModelClient;
+import agent.store.SessionRepair;
 import agent.store.SessionStore;
 import agent.tool.*;
 
@@ -15,11 +18,19 @@ import java.io.InputStreamReader;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.function.Consumer;
 
 public final class Main {
 
     private static final int MAX_TURNS = 20;
     private static final int PREVIEW_CHARS = 200;
+
+    // 压缩配置：策略值放在 Main，loop 只接收（参考 wudao ADR 0002）
+    private static final int CONTEXT_WINDOW = 64_000;     // 模型上下文窗口（token）
+    private static final int RESERVE_TOKENS = 16_384;     // 预留缓冲（pi 的取值）
+    private static final int KEEP_RECENT_TOKENS = 20_000; // 压缩时保留的最近原文（pi 的默认值）
+    // 思考：TokenCounter 没算 system prompt 和工具 schema，RESERVE_TOKENS 要不要多留一些？
+    // 思考：如果 CONTEXT_WINDOW - RESERVE_TOKENS < KEEP_RECENT_TOKENS 会怎样？要不要在启动时校验？
 
     private Main() {
     }
@@ -49,11 +60,15 @@ public final class Main {
             }
         };
 
-        AgentLoop loop = new AgentLoop(model, systemPrompt(root), tools, MAX_TURNS, gate, System.out::print,
-                new Compactor(4000, 30));
+        // 摘要器：目前和对话共用同一个模型；以后可以换成更便宜的 ModelClient
+        Summarizer summarizer = new Summarizer(model);
+
+        // Compactor 保留：L1 每轮截断，L3 是摘要连续失败时的兜底
+        AgentLoop loop = new AgentLoop(model, systemPrompt(root), tools, MAX_TURNS, gate, chunk -> {},
+                new Compactor(4000, 30), summarizer, CONTEXT_WINDOW, RESERVE_TOKENS, KEEP_RECENT_TOKENS);
 
         SessionStore store = new SessionStore(Path.of("session.jsonl"));//在指定文件下面存档
-        List<Message> history = store.load();//所有的历史
+        List<Message> history = SessionRepair.repairOrphanedToolCalls(store.load());//加载并修复悬空 tool_call
         if (!history.isEmpty()) { //如果是第一次就不。。。
             loop.restore(history);//把历史塞进AgentLoop的消息列表，模型下次调用就能看到前文
             System.out.println("已恢复上次会话（" + history.size() + " 条消息）");
@@ -66,14 +81,48 @@ public final class Main {
             String line = in.readLine();
             if (line == null || line.equals("exit")) break;
             if (line.isBlank()) continue;
-            int before = loop.messages().size();
+            // 先把用户输入实时落盘（当前 LoopEvent 还没有 UserEntered 事件）
+            safeAppend(store, new Message.User(line));
             System.out.print("agent> ");
-            String answer = loop.run(line);
-            System.out.println();
-            List<Message> newMessages = loop.messages().subList(before, loop.messages().size());
-            printTrace(newMessages);
-            for (Message m : newMessages) {
-                store.append(m);
+            boolean[] needNewline = {false};
+            Consumer<LoopEvent> onEvent = event -> {
+                switch (event) {
+                    case LoopEvent.TextDelta e -> {
+                        System.out.print(e.text());
+                        needNewline[0] = true;
+                    }
+                    case LoopEvent.Compacted e -> {
+                        if (needNewline[0]) {
+                            System.out.println();
+                            needNewline[0] = false;
+                        }
+                        System.out.println("  == 压缩摘要 " + preview(e.summary().text()));
+                        safeAppend(store, e.summary());
+                    }
+                    case LoopEvent.ModelCallFinished e -> safeAppend(store, e.message());
+                    case LoopEvent.ToolCallStarted e -> {
+                        if (needNewline[0]) {
+                            System.out.println();
+                            needNewline[0] = false;
+                        }
+                        System.out.println("  -> 调用 " + e.call().name() + " " + preview(e.call().arguments()));
+                    }
+                    case LoopEvent.ToolCallFinished e -> {
+                        System.out.println("  <- 结果 " + preview(e.result().content()));
+                        safeAppend(store, e.result());
+                    }
+                    case LoopEvent.TurnStarted e -> {
+                    }
+                    case LoopEvent.TurnFinished e -> {
+                    }
+                }
+            };
+            Terminal terminal = loop.run(line, onEvent);
+            if (needNewline[0]) {
+                System.out.println();
+            }
+            if (terminal.reason() == Terminal.Reason.MAX_TURNS) {
+                System.out.println("[提示] 本轮已达到最大轮数上限，可以继续输入指令。");
             }
         }
     }
@@ -88,26 +137,18 @@ public final class Main {
                 + "Inspect before answering; never claim something you did not verify. "
                 + "Reply in the same language as the user.";
     }
-    //打印过程
-    private static void printTrace(List<Message> messages) {
-        System.out.println("------------------下面是调用printTrace----------------");
-        for (Message message : messages) {
-            switch (message) {
-                case Message.Assistant a -> {
-                    for (ToolCall call : a.toolCalls()) {
-                        System.out.println("  -> 调用 " + call.name() + " " + preview(call.arguments()));
-                    }
-                }
-                case Message.ToolResult t -> System.out.println("  <- 结果 " + preview(t.content()));
-                case Message.Summary s -> System.out.println("  == 压缩摘要 " + preview(s.text()));
-                case Message.User u -> {
-                }
-            }
-        }
-    }
-
     private static String preview(String text) {
         String oneLine = text.replace('\r', ' ').replace('\n', ' ');
         return oneLine.length() <= PREVIEW_CHARS ? oneLine : oneLine.substring(0, PREVIEW_CHARS) + "...";
+    }
+
+    // 实时落盘辅助：Consumer<LoopEvent> 不能抛受检异常（IOException），所以在这里接住。
+    // 写盘失败只打印警告、不打断正在进行中的对话。
+    private static void safeAppend(SessionStore store, Message message) {
+        try {
+            store.append(message);
+        } catch (java.io.IOException e) {
+            System.err.println("[警告] 会话写入失败: " + e.getMessage());
+        }
     }
 }

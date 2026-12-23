@@ -73,32 +73,62 @@ public final class AgentLoop {
         messages.addAll(history);
     }
 
+    // 老签名保留，给 Main 和旧测试用：薄包装，不发事件；轮数用完时仍按老契约抛异常。
     public String run(String userInput) throws Exception {
+        Terminal terminal = run(userInput, e -> {
+        });
+        if (terminal.reason() == Terminal.Reason.MAX_TURNS) {
+            throw new IllegalStateException("max turns exceeded");
+        }
+        return terminal.finalMessage().content();
+    }
+
+    // 事件化入口：每发生一件事就通过 onEvent 推出去，结束时返回 Terminal（正常终止不抛异常）。
+    public Terminal run(String userInput, java.util.function.Consumer<LoopEvent> onEvent) throws Exception {
+        java.util.function.Consumer<LoopEvent> emit = onEvent == null ? e -> {
+        } : onEvent;
         messages.add(new Message.User(userInput));
+        Message.Assistant last = null;
         for (int turn = 1; turn <= maxTurns; turn++) {
-            Message.Assistant assistant = model.complete(systemPrompt, projectMessages(), specs, onText);//进模型的是压缩之后的
+            emit.accept(new LoopEvent.TurnStarted(turn));                       //一个轮次开始
+            final int t = turn;
+            // 文本回调：老的 onText 照常调用，同时发 TextDelta；空片段不发事件，避免噪音
+            java.util.function.Consumer<String> textSink = chunk -> {
+                onText.accept(chunk);
+                if (chunk != null && !chunk.isEmpty()) {
+                    emit.accept(new LoopEvent.TextDelta(t, chunk));            //模型吐出的文本
+                }
+            };
+            Message.Assistant assistant = model.complete(systemPrompt, projectMessages(turn, emit), specs, textSink);//进模型的是压缩之后的
             messages.add(assistant);//进账本的是完整消息
+            last = assistant;
+            emit.accept(new LoopEvent.ModelCallFinished(turn, assistant));        //模型调用结束
             if (assistant.toolCalls().isEmpty()) {
-                return assistant.content();
+                emit.accept(new LoopEvent.TurnFinished(turn, 0));     //一轮结束  工具都调用完了
+                return new Terminal(Terminal.Reason.COMPLETED, assistant);
             }
             for (ToolCall call : assistant.toolCalls()) {
-                messages.add(new Message.ToolResult(call.id(), runTool(call)));
+                emit.accept(new LoopEvent.ToolCallStarted(turn, call));            //某个工具调用开始
+                Message.ToolResult result = new Message.ToolResult(call.id(), runTool(call));
+                messages.add(result);
+                emit.accept(new LoopEvent.ToolCallFinished(turn, call, result)); //工具调用结束
             }
+            emit.accept(new LoopEvent.TurnFinished(turn, assistant.toolCalls().size())); //一轮调用结束
         }
-        throw new IllegalStateException("max turns exceeded");
+        return new Terminal(Terminal.Reason.MAX_TURNS, last);
     }
 
     // 发给模型的投影。两层压缩协作：
     //   事件式（新）：超阈值时往账本追加一条 Summary——一次性事件，持久化、resume 后不重演
     //   Compactor（旧）：每轮对投影做 L1/L3——无状态保险，账本不动
     // 账本 messages 本体只增不减（Summary 也是"增"）。
-    private List<Message> projectMessages() {
+    private List<Message> projectMessages(int turn, java.util.function.Consumer<LoopEvent> emit) {
         List<Message> projection = baseProjection();
         if (summarizer == null
                 || !TokenCounter.shouldCompact(TokenCounter.estimateTokens(projection), contextWindow, reserveTokens)) {//如果不用压缩就不压
             return projection;
         }
-        tryCompact(projection);
+        tryCompact(projection, turn, emit);
         return baseProjection();
     }
 
@@ -110,7 +140,7 @@ public final class AgentLoop {
 
     // 尝试执行一次压缩事件：选切口 → 摘要 → 往账本追加 Summary。
     // 任何一步不行就静默放弃（本轮用未压缩的投影），绝不搞崩主流程。
-    private void tryCompact(List<Message> projection) {
+    private void tryCompact(List<Message> projection, int turn, java.util.function.Consumer<LoopEvent> emit) {
         int cut = CutPointFinder.findKeptStart(projection, keepRecentTokens);
         if (cut <= 0) {
             return;
@@ -122,7 +152,9 @@ public final class AgentLoop {
             return;
         }
         int keepLast = countLedgerKeepLast(projection.size() - cut);
-        messages.add(new Message.Summary(text, keepLast));
+        Message.Summary summary = new Message.Summary(text, keepLast);
+        messages.add(summary);
+        emit.accept(new LoopEvent.Compacted(turn, summary));
     }
 
     // 把"投影里保留的消息条数 n"换算成"账本的 keepLast"。
