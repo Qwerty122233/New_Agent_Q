@@ -108,7 +108,8 @@ public final class Main {
                         System.out.println("  -> 调用 " + e.call().name() + " " + preview(e.call().arguments()));
                     }
                     case LoopEvent.ToolCallFinished e -> {
-                        System.out.println("  <- 结果 " + preview(e.result().content()));
+                        String label = e.result().isError() ? "  <- 错误 " : "  <- 结果 ";
+                        System.out.println(label + preview(e.result().content()));
                         safeAppend(store, e.result());
                     }
                     case LoopEvent.TurnStarted e -> {

@@ -36,7 +36,7 @@ public final class Compactor {
         List<Message> result = new ArrayList<>();
         for (Message message : messages) {
             if (message instanceof Message.ToolResult t && t.content().length() > toolResultMaxChars) {
-                result.add(new Message.ToolResult(t.toolCallId(), truncate(t.content())));
+                result.add(new Message.ToolResult(t.toolCallId(), truncate(t.content()), t.isError()));
             } else {
                 result.add(message);
             }

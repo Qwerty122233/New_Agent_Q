@@ -34,7 +34,7 @@ class SessionRepairTest {
         List<Message> expected = List.of(
                 new Message.User("hi"),
                 new Message.Assistant("", List.of(tc("c1"))),
-                new Message.ToolResult("c1", SessionRepair.UNAVAILABLE)
+                new Message.ToolResult("c1", SessionRepair.UNAVAILABLE, true)
         );
         assertEquals(expected, SessionRepair.repairOrphanedToolCalls(messages));
     }
@@ -48,7 +48,7 @@ class SessionRepairTest {
         List<Message> expected = List.of(
                 new Message.Assistant("", List.of(tc("c1"), tc("c2"))),
                 new Message.ToolResult("c1", "A"),
-                new Message.ToolResult("c2", SessionRepair.UNAVAILABLE)
+                new Message.ToolResult("c2", SessionRepair.UNAVAILABLE, true)
         );
         assertEquals(expected, SessionRepair.repairOrphanedToolCalls(messages));
     }
@@ -65,7 +65,7 @@ class SessionRepairTest {
                 new Message.User("read"),
                 new Message.Assistant("", List.of(tc("c1"), tc("c2"))),
                 new Message.ToolResult("c1", "A"),
-                new Message.ToolResult("c2", SessionRepair.UNAVAILABLE),
+                new Message.ToolResult("c2", SessionRepair.UNAVAILABLE, true),
                 new Message.User("continue")
         );
         assertEquals(expected, SessionRepair.repairOrphanedToolCalls(messages));

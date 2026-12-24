@@ -13,7 +13,11 @@ public sealed interface Message {
         }
 
     }
-    record ToolResult(String toolCallId, String content) implements Message {
+    record ToolResult(String toolCallId, String content, boolean isError) implements Message {
+        // 兼容老调用：不传 isError 时默认成功（false）
+        public ToolResult(String toolCallId, String content) {
+            this(toolCallId, content, false);
+        }
     }
 
     // 压缩记录：压缩发生的那一刻追加到账本末尾。
