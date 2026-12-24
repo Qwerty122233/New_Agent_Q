@@ -4,7 +4,10 @@ import agent.core.AgentLoop;
 import agent.core.Compactor;
 import agent.core.LoopEvent;
 import agent.core.Message;
+import agent.core.PermissionDecision;
 import agent.core.PermissionGate;
+import agent.core.PermissionMode;
+import agent.core.PermissionPolicy;
 import agent.core.Summarizer;
 import agent.core.Terminal;
 import agent.model.DeepSeekClient;
@@ -18,6 +21,7 @@ import java.io.InputStreamReader;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 
 public final class Main {
@@ -49,14 +53,27 @@ public final class Main {
         Path root = Path.of("").toAbsolutePath();
         List<Tool> tools = List.of(new ReadFileTool(root), new WriteFileTool(root), new EditTool(root), new GlobTool(root), new GrepTool(root), new ShellTool(root, Duration.ofSeconds(30)));
 
+        PermissionMode mode = parseMode(args);
+        PermissionPolicy policy = new PermissionPolicy(mode, Set.of(), Set.of(), Set.of());
+        System.out.println("权限模式: " + mode);
+
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in));
-        PermissionGate gate = (tool, call) -> {
-            if (!tool.destructive()) return true;
-            System.out.print("允许执行 " + call.name() + " " + call.arguments() + " ? [y/n] ");
-            try {
-                return "y".equalsIgnoreCase(in.readLine());
-            } catch (java.io.IOException e) {
-                return false;
+        PermissionGate gate = (tool, call) -> switch (policy.decide(tool, call)) {
+            case PermissionDecision.Allow ignored -> true;
+            case PermissionDecision.Deny d -> {
+                System.out.println("  [拒绝] " + call.name() + " (" + d.reason() + ")");
+                yield false;
+            }
+            case PermissionDecision.Ask a -> {
+                // 加锁防止 ASK 模式下并发只读工具同时抢读 System.in
+                synchronized (in) {
+                    System.out.print("允许执行 " + call.name() + " " + call.arguments() + " (" + a.reason() + ") ? [y/n] ");
+                    try {
+                        yield "y".equalsIgnoreCase(in.readLine());
+                    } catch (java.io.IOException e) {
+                        yield false;
+                    }
+                }
             }
         };
 
@@ -130,6 +147,24 @@ public final class Main {
 
     static String banner() {
         return "new-agent 0.1.0 on Java " + Runtime.version().feature();
+    }
+
+    // 解析启动参数里的 --mode <plan|default|ask|auto>，缺省为 DEFAULT；未知值回落 DEFAULT（保守）
+    private static PermissionMode parseMode(String[] args) {
+        if (args == null) {
+            return PermissionMode.DEFAULT;
+        }
+        for (int i = 0; i < args.length - 1; i++) {
+            if ("--mode".equals(args[i])) {
+                try {
+                    return PermissionMode.valueOf(args[i + 1].toUpperCase());
+                } catch (IllegalArgumentException e) {
+                    System.out.println("[警告] 未知权限模式 " + args[i + 1] + "，使用 DEFAULT");
+                    return PermissionMode.DEFAULT;
+                }
+            }
+        }
+        return PermissionMode.DEFAULT;
     }
 
     private static String systemPrompt(Path root) {
