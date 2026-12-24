@@ -90,6 +90,10 @@ public final class SessionStore {
                 node.put("type", "tool_result");
                 node.put("toolCallId", t.toolCallId());
                 node.put("content", t.content());
+                // additive-only：只有失败时才落盘 isError，保持成功记录与旧格式字节一致
+                if (t.isError()) {
+                    node.put("isError", true);
+                }
             }
             case Message.Summary s -> {
                 node.put("type", "summary");
@@ -122,7 +126,8 @@ public final class SessionStore {
             case "tool_result":
                 return new Message.ToolResult(
                         node.path("toolCallId").asText(),
-                        node.path("content").asText());
+                        node.path("content").asText(),
+                        node.path("isError").asBoolean(false));
             case "summary":
                 return new Message.Summary(
                         node.path("text").asText(),

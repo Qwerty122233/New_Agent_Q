@@ -38,7 +38,7 @@ public final class SessionRepair {
             // 没被回答的 toolCall 就是孤儿，按原顺序补上合成结果
             for (ToolCall call : a.toolCalls()) {
                 if (!answered.contains(call.id())) {
-                    out.add(new Message.ToolResult(call.id(), UNAVAILABLE));
+                    out.add(new Message.ToolResult(call.id(), UNAVAILABLE, true));
                 }
             }
         }

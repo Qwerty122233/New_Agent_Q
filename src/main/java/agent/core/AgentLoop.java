@@ -2,11 +2,13 @@ package agent.core;
 
 import agent.model.ModelClient;
 import agent.tool.Tool;
+import agent.tool.ToolArgs;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 public final class AgentLoop {
 
@@ -107,12 +109,7 @@ public final class AgentLoop {
                 emit.accept(new LoopEvent.TurnFinished(turn, 0));     //一轮结束  工具都调用完了
                 return new Terminal(Terminal.Reason.COMPLETED, assistant);
             }
-            for (ToolCall call : assistant.toolCalls()) {
-                emit.accept(new LoopEvent.ToolCallStarted(turn, call));            //某个工具调用开始
-                Message.ToolResult result = new Message.ToolResult(call.id(), runTool(call));
-                messages.add(result);
-                emit.accept(new LoopEvent.ToolCallFinished(turn, call, result)); //工具调用结束
-            }
+            executeBatch(turn, assistant.toolCalls(), emit);
             emit.accept(new LoopEvent.TurnFinished(turn, assistant.toolCalls().size())); //一轮调用结束
         }
         return new Terminal(Terminal.Reason.MAX_TURNS, last);
@@ -176,18 +173,54 @@ public final class AgentLoop {
         return messages.size() - i;
     }
 
-    private String runTool(ToolCall call) {
+    // 批次执行：>=2 个工具且全部只读时并发跑，否则整批串行跑（参考 wudao loop.ts）。
+    // 只有工具执行本身并发；messages.add 和 emit 始终留在主线程，并严格按原顺序写回。
+    private void executeBatch(int turn, List<ToolCall> calls, java.util.function.Consumer<LoopEvent> emit) {
+        boolean allReadOnly = calls.size() > 1 && calls.stream().allMatch(call -> {
+            Tool tool = tools.get(call.name());
+            return tool != null && tool.readOnly();
+        });
+        if (!allReadOnly) {
+            for (ToolCall call : calls) {
+                emit.accept(new LoopEvent.ToolCallStarted(turn, call));
+                Message.ToolResult result = runTool(call);
+                messages.add(result);
+                emit.accept(new LoopEvent.ToolCallFinished(turn, call, result));
+            }
+            return;
+        }
+        List<CompletableFuture<Message.ToolResult>> futures = new ArrayList<>(calls.size());
+        //先让它们都循环开始
+        for (ToolCall call : calls) {
+            emit.accept(new LoopEvent.ToolCallStarted(turn, call));
+            futures.add(CompletableFuture.supplyAsync(() -> runTool(call)));
+        }
+        //再让它们都循环结束
+        for (int i = 0; i < calls.size(); i++) {
+            Message.ToolResult result = futures.get(i).join();
+            messages.add(result);
+            emit.accept(new LoopEvent.ToolCallFinished(turn, calls.get(i), result));
+        }
+    }
+
+    private Message.ToolResult runTool(ToolCall call) {
         Tool tool = tools.get(call.name());
         if (tool == null) {
-            return "error: unknown tool " + call.name();
+            return new Message.ToolResult(call.id(),
+                    "error: unknown tool " + call.name() + ToolArgs.didYouMean(call.name(), tools.keySet()), true);
+        }
+        // 参数校验放在权限检查之前：连必填字段都缺的无效调用，没必要打扰用户确认
+        String invalid = ToolArgs.validate(tool.spec(), call.arguments());
+        if (invalid != null) {
+            return new Message.ToolResult(call.id(), "error: " + invalid, true);
         }
         if (!gate.allow(tool, call)) {
-            return "error: permission denied";
+            return new Message.ToolResult(call.id(), "error: permission denied", true);
         }
         try {
-            return tool.execute(call.arguments());
+            return new Message.ToolResult(call.id(), tool.execute(call.arguments()), false);
         } catch (Exception e) {
-            return "error: " + e.getMessage();
+            return new Message.ToolResult(call.id(), "error: " + e.getMessage(), true);
         }
     }
 }
