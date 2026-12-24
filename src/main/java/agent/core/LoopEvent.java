@@ -12,6 +12,10 @@ public sealed interface LoopEvent {
     record TurnStarted(int turn) implements LoopEvent {
     }
 
+    // 模型流式吐出的一段思考过程（推理模型的 reasoning_content）
+    record ReasoningDelta(int turn, String text) implements LoopEvent {
+    }
+
     // 模型流式吐出的一段文本
     record TextDelta(int turn, String text) implements LoopEvent {
     }
@@ -32,7 +36,12 @@ public sealed interface LoopEvent {
     record Compacted(int turn, Message.Summary summary) implements LoopEvent {
     }
 
+    // 某次模型调用结束时返回真实 token 用量（含 KV cache 命中数）
+    record Usage(int turn, ModelUsage usage) implements LoopEvent {
+    }
+
     // 一轮结束（工具都跑完，或者没有工具调用）
     record TurnFinished(int turn, int toolCallCount) implements LoopEvent {
     }
+
 }

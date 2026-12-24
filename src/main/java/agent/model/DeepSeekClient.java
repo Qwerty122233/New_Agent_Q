@@ -1,6 +1,7 @@
 package agent.model;
 
 import agent.core.Message;
+import agent.core.ModelUsage;
 import agent.core.ToolCall;
 import agent.core.ToolSpec;
 
@@ -68,11 +69,33 @@ public final class DeepSeekClient implements ModelClient {
 
     // SSE 版本：模型每吐一个文本块就调一次 onText。
     // 这一层带重试：429/5xx/网络错误按指数退避重试，硬错误（4xx 其他）立刻抛。
+    @Override
     public Message.Assistant complete(String systemPrompt, List<Message> messages, List<ToolSpec> tools,
                                       java.util.function.Consumer<String> onText) throws Exception {
+        return complete(systemPrompt, messages, tools, onText, usage -> {
+        });
+    }
+
+    @Override
+    public Message.Assistant complete(String systemPrompt, List<Message> messages, List<ToolSpec> tools,
+                                      java.util.function.Consumer<String> onText,
+                                      java.util.function.Consumer<ModelUsage> onUsage) throws Exception {
+        return complete(systemPrompt, messages, tools, onText, onUsage, r -> {
+        });
+    }
+
+    @Override
+    public Message.Assistant complete(String systemPrompt, List<Message> messages, List<ToolSpec> tools,
+                                      java.util.function.Consumer<String> onText,
+                                      java.util.function.Consumer<ModelUsage> onUsage,
+                                      java.util.function.Consumer<String> onReasoning) throws Exception {
+        java.util.function.Consumer<ModelUsage> usageSink = onUsage == null ? u -> {
+        } : onUsage;
+        java.util.function.Consumer<String> reasoningSink = onReasoning == null ? r -> {
+        } : onReasoning;
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             try {
-                return completeOnce(systemPrompt, messages, tools, onText);
+                return completeOnce(systemPrompt, messages, tools, onText, usageSink, reasoningSink);
             } catch (ApiException e) {
                 if (!e.retryable() || attempt == MAX_ATTEMPTS) {
                     throw e;
@@ -89,7 +112,9 @@ public final class DeepSeekClient implements ModelClient {
 
     // 单次尝试：发一次请求、读一次流。失败抛异常，由上面的重试层决定要不要再来。
     private Message.Assistant completeOnce(String systemPrompt, List<Message> messages, List<ToolSpec> tools,
-                                           java.util.function.Consumer<String> onText) throws Exception {
+                                           java.util.function.Consumer<String> onText,
+                                           java.util.function.Consumer<ModelUsage> onUsage,
+                                           java.util.function.Consumer<String> onReasoning) throws Exception {
         String body = buildRequestBody(systemPrompt, messages, tools, true);
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/chat/completions"))
                 .timeout(Duration.ofMinutes(2))
@@ -118,7 +143,16 @@ public final class DeepSeekClient implements ModelClient {
                     break;
                 }
                 JsonNode chunk = JSON.readTree(payload);
+                JsonNode usageNode = chunk.path("usage");
+                if (usageNode.isObject()) {
+                    onUsage.accept(parseUsage(usageNode));
+                }
                 JsonNode delta = chunk.path("choices").path(0).path("delta");
+
+                String reasoning = extractReasoning(delta);
+                if (!reasoning.isEmpty()) {
+                    onReasoning.accept(reasoning);
+                }
 
                 if (delta.path("content").isTextual()) {
                     String piece = delta.path("content").asText();
@@ -178,6 +212,23 @@ public final class DeepSeekClient implements ModelClient {
         }
     }
 
+    // 提取推理模型 SSE delta 里的 reasoning_content 片段；没有则返回空串。
+    static String extractReasoning(JsonNode delta) {
+        return delta.path("reasoning_content").isTextual()
+                ? delta.path("reasoning_content").asText()
+                : "";
+    }
+
+    // 解析 usage JSON 块：优先读 DeepSeek 的 prompt_cache_hit_tokens，没有则回落 OpenAI 的 prompt_tokens_details.cached_tokens
+    static ModelUsage parseUsage(JsonNode usageNode) {
+        int prompt = usageNode.path("prompt_tokens").asInt(0);
+        int completion = usageNode.path("completion_tokens").asInt(0);
+        int cacheHit = usageNode.has("prompt_cache_hit_tokens")
+                ? usageNode.path("prompt_cache_hit_tokens").asInt(0)
+                : usageNode.path("prompt_tokens_details").path("cached_tokens").asInt(0);
+        return new ModelUsage(prompt, completion, cacheHit);
+    }
+
     // 包私有方法，不联网也能测：把消息列表和工具列表拼成 API 要的 JSON 字符串
     String buildRequestBody(String systemPrompt, List<Message> messages, List<ToolSpec> tools) throws Exception {
         return buildRequestBody(systemPrompt, messages, tools, false);
@@ -189,6 +240,8 @@ public final class DeepSeekClient implements ModelClient {
         root.put("model", model);
         if (stream) {
             root.put("stream", true);
+            // 流式模式下必须显式要求返回 usage，否则服务器不会在末尾附带 token 与 cache 命中账单
+            root.putObject("stream_options").put("include_usage", true);
         }
 
         ArrayNode msgs = root.putArray("messages");

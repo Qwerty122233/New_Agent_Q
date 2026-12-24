@@ -102,9 +102,23 @@ public final class Main {
             safeAppend(store, new Message.User(line));
             System.out.print("agent> ");
             boolean[] needNewline = {false};
+            boolean[] inReasoning = {false};
             Consumer<LoopEvent> onEvent = event -> {
                 switch (event) {
+                    case LoopEvent.ReasoningDelta e -> {
+                        if (!inReasoning[0]) {
+                            System.out.print("[思考] ");
+                            inReasoning[0] = true;
+                        }
+                        System.out.print(e.text());
+                        needNewline[0] = true;
+                    }
                     case LoopEvent.TextDelta e -> {
+                        if (inReasoning[0]) {
+                            System.out.println();
+                            System.out.print("agent> ");
+                            inReasoning[0] = false;
+                        }
                         System.out.print(e.text());
                         needNewline[0] = true;
                     }
@@ -128,6 +142,15 @@ public final class Main {
                         String label = e.result().isError() ? "  <- 错误 " : "  <- 结果 ";
                         System.out.println(label + preview(e.result().content()));
                         safeAppend(store, e.result());
+                    }
+                    case LoopEvent.Usage e -> {
+                        if (needNewline[0]) {
+                            System.out.println();
+                            needNewline[0] = false;
+                        }
+                        System.out.println("  [usage] in=" + e.usage().promptTokens()
+                                + " (cache " + e.usage().cacheHitPercent() + "%)"
+                                + " out=" + e.usage().completionTokens());
                     }
                     case LoopEvent.TurnStarted e -> {
                     }

@@ -101,7 +101,21 @@ public final class AgentLoop {
                     emit.accept(new LoopEvent.TextDelta(t, chunk));            //模型吐出的文本
                 }
             };
-            Message.Assistant assistant = model.complete(systemPrompt, projectMessages(turn, emit), specs, textSink);//进模型的是压缩之后的
+            Message.Assistant assistant = model.complete(
+                    systemPrompt,
+                    projectMessages(turn, emit),
+                    specs,
+                    textSink,
+                    usage -> {
+                        if (usage != null) {
+                            emit.accept(new LoopEvent.Usage(t, usage));
+                        }
+                    },
+                    reasoning -> {
+                        if (reasoning != null && !reasoning.isEmpty()) {
+                            emit.accept(new LoopEvent.ReasoningDelta(t, reasoning));
+                        }
+                    });//进模型的是压缩之后的
             messages.add(assistant);//进账本的是完整消息
             last = assistant;
             emit.accept(new LoopEvent.ModelCallFinished(turn, assistant));        //模型调用结束

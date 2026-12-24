@@ -98,4 +98,38 @@ class DeepSeekClientTest {
         assertEquals(1, a.toolCalls().size());
         assertEquals(new ToolCall("call_1", "read_file", "{\"path\":\"pom.xml\"}"), a.toolCalls().get(0));
     }
+
+    @Test
+    void streamRequestIncludesUsageOption() throws Exception {
+        String streamBody = client().buildRequestBody("sys", List.of(), List.of(), true);
+        assertTrue(JSON.readTree(streamBody).path("stream_options").path("include_usage").asBoolean());
+
+        String nonStreamBody = client().buildRequestBody("sys", List.of(), List.of(), false);
+        assertFalse(JSON.readTree(nonStreamBody).has("stream_options"));
+    }
+
+    @Test
+    void parsesDeepSeekAndOpenAiStyleUsage() throws Exception {
+        var ds = DeepSeekClient.parseUsage(JSON.readTree(
+                "{\"prompt_tokens\":1000,\"completion_tokens\":50,\"prompt_cache_hit_tokens\":800}"));
+        assertEquals(1000, ds.promptTokens());
+        assertEquals(50, ds.completionTokens());
+        assertEquals(800, ds.cacheHitTokens());
+        assertEquals(80, ds.cacheHitPercent());
+
+        var openai = DeepSeekClient.parseUsage(JSON.readTree(
+                "{\"prompt_tokens\":200,\"completion_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":100}}"));
+        assertEquals(100, openai.cacheHitTokens());
+        assertEquals(50, openai.cacheHitPercent());
+    }
+
+    @Test
+    void extractsReasoningContentDelta() throws Exception {
+        assertEquals("let me think", DeepSeekClient.extractReasoning(
+                JSON.readTree("{\"reasoning_content\":\"let me think\",\"content\":null}")));
+        assertEquals("", DeepSeekClient.extractReasoning(
+                JSON.readTree("{\"content\":\"hello\"}")));
+        assertEquals("", DeepSeekClient.extractReasoning(
+                JSON.readTree("{\"reasoning_content\":null}")));
+    }
 }
