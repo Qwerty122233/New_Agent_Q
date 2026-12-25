@@ -9,6 +9,7 @@ import agent.core.PermissionGate;
 import agent.core.PermissionMode;
 import agent.core.PermissionPolicy;
 import agent.core.ProjectContext;
+import agent.core.SkillLoader;
 import agent.core.Summarizer;
 import agent.core.Terminal;
 import agent.model.DeepSeekClient;
@@ -205,7 +206,8 @@ public final class Main {
                 + "Use read_file to read files and shell to run commands. "
                 + "Inspect before answering; never claim something you did not verify. "
                 + "Reply in the same language as the user."
-                + ProjectContext.load(root);
+                + ProjectContext.load(root)
+                + SkillLoader.formatCatalog(SkillLoader.discover(root));
     }
     private static String preview(String text) {
         String oneLine = text.replace('\r', ' ').replace('\n', ' ');
