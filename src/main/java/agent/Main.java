@@ -22,6 +22,7 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -53,7 +54,9 @@ public final class Main {
         }
 
         Path root = Path.of("").toAbsolutePath();
-        List<Tool> tools = List.of(new ReadFileTool(root), new WriteFileTool(root), new EditTool(root), new GlobTool(root), new GrepTool(root), new ShellTool(root, Duration.ofSeconds(30)));
+        List<Tool> baseTools = List.of(new ReadFileTool(root), new WriteFileTool(root), new EditTool(root), new GlobTool(root), new GrepTool(root), new ShellTool(root, Duration.ofSeconds(30)));
+        List<Tool> tools = new ArrayList<>(baseTools);
+        tools.add(new TaskTool(model, baseTools, 8));
 
         PermissionMode mode = parseMode(args);
         PermissionPolicy policy = new PermissionPolicy(mode, Set.of(), Set.of(), Set.of());
