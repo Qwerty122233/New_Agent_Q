@@ -9,6 +9,7 @@ public record Terminal(Reason reason, Message.Assistant finalMessage) {
 
     public enum Reason {
         COMPLETED,   // 模型给出了不带工具调用的回复
-        MAX_TURNS    // 轮数用完，任务还没做完
+        MAX_TURNS,   // 轮数用完，任务还没做完
+        ABORTED      // 被循环安全检测（LoopSafety）强制中止
     }
 }

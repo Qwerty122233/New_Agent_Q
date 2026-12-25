@@ -8,6 +8,7 @@ import agent.core.PermissionDecision;
 import agent.core.PermissionGate;
 import agent.core.PermissionMode;
 import agent.core.PermissionPolicy;
+import agent.core.ProjectContext;
 import agent.core.Summarizer;
 import agent.core.Terminal;
 import agent.model.DeepSeekClient;
@@ -152,6 +153,13 @@ public final class Main {
                                 + " (cache " + e.usage().cacheHitPercent() + "%)"
                                 + " out=" + e.usage().completionTokens());
                     }
+                    case LoopEvent.LoopDetected e -> {
+                        if (needNewline[0]) {
+                            System.out.println();
+                            needNewline[0] = false;
+                        }
+                        System.out.println("  [循环检测 #" + e.attempt() + "] " + e.kind() + ": " + e.evidence());
+                    }
                     case LoopEvent.TurnStarted e -> {
                     }
                     case LoopEvent.TurnFinished e -> {
@@ -164,6 +172,8 @@ public final class Main {
             }
             if (terminal.reason() == Terminal.Reason.MAX_TURNS) {
                 System.out.println("[提示] 本轮已达到最大轮数上限，可以继续输入指令。");
+            } else if (terminal.reason() == Terminal.Reason.ABORTED) {
+                System.out.println("[提示] 检测到重复死循环，已中止本轮。请换一种说法或给出更多线索。");
             }
         }
     }
@@ -194,7 +204,8 @@ public final class Main {
         return "You are a coding assistant working in the directory " + root + " on " + System.getProperty("os.name") + ". "
                 + "Use read_file to read files and shell to run commands. "
                 + "Inspect before answering; never claim something you did not verify. "
-                + "Reply in the same language as the user.";
+                + "Reply in the same language as the user."
+                + ProjectContext.load(root);
     }
     private static String preview(String text) {
         String oneLine = text.replace('\r', ' ').replace('\n', ' ');

@@ -40,6 +40,10 @@ public sealed interface LoopEvent {
     record Usage(int turn, ModelUsage usage) implements LoopEvent {
     }
 
+    // 检测到可能的工具死循环：attempt=1 为提醒自救，attempt=2 为强制中止
+    record LoopDetected(int turn, String kind, String evidence, int attempt) implements LoopEvent {
+    }
+
     // 一轮结束（工具都跑完，或者没有工具调用）
     record TurnFinished(int turn, int toolCallCount) implements LoopEvent {
     }

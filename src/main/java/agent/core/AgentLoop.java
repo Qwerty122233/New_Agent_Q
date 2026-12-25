@@ -90,6 +90,8 @@ public final class AgentLoop {
         java.util.function.Consumer<LoopEvent> emit = onEvent == null ? e -> {
         } : onEvent;
         messages.add(new Message.User(userInput));
+        LoopSafety safety = new LoopSafety();
+        int loopWarnings = 0;
         Message.Assistant last = null;
         for (int turn = 1; turn <= maxTurns; turn++) {
             emit.accept(new LoopEvent.TurnStarted(turn));                       //一个轮次开始
@@ -123,7 +125,21 @@ public final class AgentLoop {
                 emit.accept(new LoopEvent.TurnFinished(turn, 0));     //一轮结束  工具都调用完了
                 return new Terminal(Terminal.Reason.COMPLETED, assistant);
             }
-            executeBatch(turn, assistant.toolCalls(), emit);
+            executeBatch(turn, assistant.toolCalls(), emit, safety);
+            var verdict = safety.detect();
+            if (verdict.isPresent()) {
+                LoopSafety.Verdict v = verdict.get();
+                loopWarnings++;
+                emit.accept(new LoopEvent.LoopDetected(turn, v.kind(), v.evidence(), loopWarnings));
+                if (loopWarnings >= 2) {
+                    emit.accept(new LoopEvent.TurnFinished(turn, assistant.toolCalls().size()));
+                    return new Terminal(Terminal.Reason.ABORTED, assistant);
+                }
+                safety.reset();
+                messages.add(new Message.User("[system note] Possible loop detected ("
+                        + v.kind() + ": " + v.evidence()
+                        + "). Change approach or ask the user for clarification."));
+            }
             emit.accept(new LoopEvent.TurnFinished(turn, assistant.toolCalls().size())); //一轮调用结束
         }
         return new Terminal(Terminal.Reason.MAX_TURNS, last);
@@ -189,7 +205,9 @@ public final class AgentLoop {
 
     // 批次执行：>=2 个工具且全部只读时并发跑，否则整批串行跑（参考 wudao loop.ts）。
     // 只有工具执行本身并发；messages.add 和 emit 始终留在主线程，并严格按原顺序写回。
-    private void executeBatch(int turn, List<ToolCall> calls, java.util.function.Consumer<LoopEvent> emit) {
+    private void executeBatch(int turn, List<ToolCall> calls,
+                              java.util.function.Consumer<LoopEvent> emit,
+                              LoopSafety safety) {
         boolean allReadOnly = calls.size() > 1 && calls.stream().allMatch(call -> {
             Tool tool = tools.get(call.name());
             return tool != null && tool.readOnly();
@@ -199,6 +217,7 @@ public final class AgentLoop {
                 emit.accept(new LoopEvent.ToolCallStarted(turn, call));
                 Message.ToolResult result = runTool(call);
                 messages.add(result);
+                safety.record(call, result.isError());
                 emit.accept(new LoopEvent.ToolCallFinished(turn, call, result));
             }
             return;
@@ -211,9 +230,11 @@ public final class AgentLoop {
         }
         //再让它们都循环结束
         for (int i = 0; i < calls.size(); i++) {
+            ToolCall call = calls.get(i);
             Message.ToolResult result = futures.get(i).join();
             messages.add(result);
-            emit.accept(new LoopEvent.ToolCallFinished(turn, calls.get(i), result));
+            safety.record(call, result.isError());
+            emit.accept(new LoopEvent.ToolCallFinished(turn, call, result));
         }
     }
 
