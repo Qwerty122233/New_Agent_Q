@@ -24,7 +24,11 @@ public final class AgentLoop {
     private final int keepRecentTokens;       // 压缩时保留最近多少 token 的原文
     private final Map<String, Tool> tools = new LinkedHashMap<>();
     private final List<ToolSpec> specs;
+    private static final int MAX_STOP_GATE_INSISTS = 2;
+
     private final List<Message> messages = new ArrayList<>();
+    private final UsageCalibration calibration = new UsageCalibration();
+    private StopGate stopGate;
 
     public AgentLoop(ModelClient model, String systemPrompt, List<Tool> tools, int maxTurns) {
         this(model, systemPrompt, tools, maxTurns, (tool, call) -> true);
@@ -65,6 +69,15 @@ public final class AgentLoop {
         this.specs = tools.stream().map(Tool::spec).toList();
     }
 
+    // 可选：挂接 ADR 0007 收尾守门员（如 TodoTool.stopGate()），null 表示不拦截
+    public void setStopGate(StopGate stopGate) {
+        this.stopGate = stopGate;
+    }
+
+    public double calibrationRatio() {
+        return calibration.ratio();
+    }
+
     public List<Message> messages() {
         return List.copyOf(messages);
     }
@@ -92,6 +105,7 @@ public final class AgentLoop {
         messages.add(new Message.User(userInput));
         LoopSafety safety = new LoopSafety();
         int loopWarnings = 0;
+        int stopGateInsists = 0;
         Message.Assistant last = null;
         for (int turn = 1; turn <= maxTurns; turn++) {
             emit.accept(new LoopEvent.TurnStarted(turn));                       //一个轮次开始
@@ -103,13 +117,16 @@ public final class AgentLoop {
                     emit.accept(new LoopEvent.TextDelta(t, chunk));            //模型吐出的文本
                 }
             };
+            List<Message> projected = projectMessages(turn, emit);
+            int estimatedPromptTokens = TokenCounter.estimateTokens(projected);
             Message.Assistant assistant = model.complete(
                     systemPrompt,
-                    projectMessages(turn, emit),
+                    projected,
                     specs,
                     textSink,
                     usage -> {
-                        if (usage != null) {
+                        if (usage != null) {//大模型传进来用了多少token:  usage.promptTokens()
+                            calibration.observe(estimatedPromptTokens, usage.promptTokens());
                             emit.accept(new LoopEvent.Usage(t, usage));
                         }
                     },
@@ -122,6 +139,16 @@ public final class AgentLoop {
             last = assistant;
             emit.accept(new LoopEvent.ModelCallFinished(turn, assistant));        //模型调用结束
             if (assistant.toolCalls().isEmpty()) {
+                if (stopGate != null && stopGateInsists < MAX_STOP_GATE_INSISTS) {
+                    var nudge = stopGate.check();
+                    if (nudge.isPresent()) {
+                        stopGateInsists++;
+                        emit.accept(new LoopEvent.GateInjected(turn, nudge.get()));
+                        messages.add(new Message.User("[system note] " + nudge.get()));
+                        emit.accept(new LoopEvent.TurnFinished(turn, 0));
+                        continue;
+                    }
+                }
                 emit.accept(new LoopEvent.TurnFinished(turn, 0));     //一轮结束  工具都调用完了
                 return new Terminal(Terminal.Reason.COMPLETED, assistant);
             }
@@ -151,8 +178,9 @@ public final class AgentLoop {
     // 账本 messages 本体只增不减（Summary 也是"增"）。
     private List<Message> projectMessages(int turn, java.util.function.Consumer<LoopEvent> emit) {
         List<Message> projection = baseProjection();
+        int calibrated = calibration.calibrate(TokenCounter.estimateTokens(projection));
         if (summarizer == null
-                || !TokenCounter.shouldCompact(TokenCounter.estimateTokens(projection), contextWindow, reserveTokens)) {//如果不用压缩就不压
+                || !TokenCounter.shouldCompact(calibrated, contextWindow, reserveTokens)) {//如果不用压缩就不压
             return projection;
         }
         tryCompact(projection, turn, emit);
@@ -168,14 +196,20 @@ public final class AgentLoop {
     // 尝试执行一次压缩事件：选切口 → 摘要 → 往账本追加 Summary。
     // 任何一步不行就静默放弃（本轮用未压缩的投影），绝不搞崩主流程。
     private void tryCompact(List<Message> projection, int turn, java.util.function.Consumer<LoopEvent> emit) {
-        int cut = CutPointFinder.findKeptStart(projection, keepRecentTokens);
+        int cut = CutPointFinder.findKeptStart(projection, keepRecentTokens);//最接近原文保留多少条？
         if (cut <= 0) {
             return;
         }
+        List<Message> span = projection.subList(0, cut);
+        int spanTokens = TokenCounter.estimateTokens(span);
         String text;
         try {
-            text = summarizer.summarize(projection.subList(0, cut));
+            text = summarizer.summarize(span);
         } catch (Exception e) {
+            return;
+        }
+        int summaryTokens = TokenCounter.estimateTokens(new Message.User(text));
+        if (!SummaryGuard.isWorthCompacting(spanTokens, summaryTokens)) {
             return;
         }
         int keepLast = countLedgerKeepLast(projection.size() - cut);

@@ -55,7 +55,9 @@ public final class Main {
 
         Path root = Path.of("").toAbsolutePath();
         List<Tool> baseTools = List.of(new ReadFileTool(root), new WriteFileTool(root), new EditTool(root), new GlobTool(root), new GrepTool(root), new ShellTool(root, Duration.ofSeconds(30)));
+        TodoTool todoTool = new TodoTool();
         List<Tool> tools = new ArrayList<>(baseTools);
+        tools.add(todoTool);
         tools.add(new TaskTool(model, baseTools, 8));
 
         PermissionMode mode = parseMode(args);
@@ -88,6 +90,7 @@ public final class Main {
         // Compactor 保留：L1 每轮截断，L3 是摘要连续失败时的兜底
         AgentLoop loop = new AgentLoop(model, systemPrompt(root), tools, MAX_TURNS, gate, chunk -> {},
                 new Compactor(4000, 30), summarizer, CONTEXT_WINDOW, RESERVE_TOKENS, KEEP_RECENT_TOKENS);
+        loop.setStopGate(todoTool.stopGate());
 
         SessionStore store = new SessionStore(Path.of("session.jsonl"));//在指定文件下面存档
         List<Message> history = SessionRepair.repairOrphanedToolCalls(store.load());//加载并修复悬空 tool_call
@@ -156,6 +159,13 @@ public final class Main {
                         System.out.println("  [usage] in=" + e.usage().promptTokens()
                                 + " (cache " + e.usage().cacheHitPercent() + "%)"
                                 + " out=" + e.usage().completionTokens());
+                    }
+                    case LoopEvent.GateInjected e -> {
+                        if (needNewline[0]) {
+                            System.out.println();
+                            needNewline[0] = false;
+                        }
+                        System.out.println("  [stop gate] " + preview(e.note()));
                     }
                     case LoopEvent.LoopDetected e -> {
                         if (needNewline[0]) {
