@@ -9,6 +9,7 @@ import agent.core.PermissionGate;
 import agent.core.PermissionMode;
 import agent.core.PermissionPolicy;
 import agent.core.ProjectContext;
+import agent.core.SidecarAuditor;
 import agent.core.SkillLoader;
 import agent.core.Summarizer;
 import agent.core.Terminal;
@@ -42,8 +43,7 @@ public final class Main {
     private Main() {
     }
     public static void main(String[] args) throws Exception {
-        System.out.println(banner());
-
+        System.out.println(banner());//欢迎标语
         ModelClient model;
         try {
             model = DeepSeekClient.fromEnv();
@@ -52,7 +52,6 @@ public final class Main {
             System.exit(1);
             return;
         }
-
         Path root = Path.of("").toAbsolutePath();
         List<Tool> baseTools = List.of(new ReadFileTool(root), new WriteFileTool(root), new EditTool(root), new GlobTool(root), new GrepTool(root), new ShellTool(root, Duration.ofSeconds(30)));
         TodoTool todoTool = new TodoTool();
@@ -60,13 +59,37 @@ public final class Main {
         tools.add(todoTool);
         tools.add(new TaskTool(model, baseTools, 8));
 
-        PermissionMode mode = parseMode(args);
-        PermissionPolicy policy = new PermissionPolicy(mode, Set.of(), Set.of(), Set.of());
-        System.out.println("权限模式: " + mode);
+        PermissionMode mode = parseMode(args); //启动模式  主要是用来询问怎么使用工具的
+        boolean sidecarEnabled = hasFlag(args, "--sidecar");//检查这次工具调用本事是不是危险的
+        SidecarAuditor auditor = sidecarEnabled ? new SidecarAuditor(model) : null;
+        PermissionPolicy policy = new PermissionPolicy(
+                mode,
+                Set.of(),
+                Set.of(),
+                Set.of(),
+                PermissionPolicy.defaultDenyRules(),
+                PermissionPolicy.defaultAskRules());
+        System.out.println("权限模式: " + mode + (sidecarEnabled ? " (sidecar 已开启)" : ""));
 
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in));
+        //gate的值在后面传进去
         PermissionGate gate = (tool, call) -> switch (policy.decide(tool, call)) {
-            case PermissionDecision.Allow ignored -> true;
+            case PermissionDecision.Allow ignored -> {
+                if (auditor != null && !tool.readOnly()) {
+                    SidecarAuditor.Risk risk = auditor.assess(call);
+                    if (risk == SidecarAuditor.Risk.HIGH) {
+                        synchronized (in) {
+                            System.out.print("  [安全审计 HIGH] 允许执行 " + call.name() + " " + call.arguments() + " ? [y/n] ");
+                            try {
+                                yield "y".equalsIgnoreCase(in.readLine());
+                            } catch (java.io.IOException e) {
+                                yield false;
+                            }
+                        }
+                    }
+                }
+                yield true;
+            }
             case PermissionDecision.Deny d -> {
                 System.out.println("  [拒绝] " + call.name() + " (" + d.reason() + ")");
                 yield false;
@@ -94,7 +117,7 @@ public final class Main {
 
         SessionStore store = new SessionStore(Path.of("session.jsonl"));//在指定文件下面存档
         List<Message> history = SessionRepair.repairOrphanedToolCalls(store.load());//加载并修复悬空 tool_call
-        if (!history.isEmpty()) { //如果是第一次就不。。。
+        if (!history.isEmpty()) { //如果没有对话历史就不用塞进去
             loop.restore(history);//把历史塞进AgentLoop的消息列表，模型下次调用就能看到前文
             System.out.println("已恢复上次会话（" + history.size() + " 条消息）");
         }
@@ -194,6 +217,18 @@ public final class Main {
 
     static String banner() {
         return "new-agent 0.1.0 on Java " + Runtime.version().feature();
+    }
+
+    private static boolean hasFlag(String[] args, String flag) {
+        if (args == null) {
+            return false;
+        }
+        for (String arg : args) {
+            if (flag.equals(arg)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // 解析启动参数里的 --mode <plan|default|ask|auto>，缺省为 DEFAULT；未知值回落 DEFAULT（保守）

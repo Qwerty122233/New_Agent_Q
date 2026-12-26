@@ -73,4 +73,34 @@ class PermissionPolicyTest {
         PermissionDecision decision = policy.decide(undeclared, new ToolCall("c1", "mystery", "{}"));
         assertInstanceOf(PermissionDecision.Ask.class, decision);
     }
+
+    @Test
+    void denyRuleBlocksDangerousShellCommandEvenInAutoMode() {
+        PermissionPolicy policy = new PermissionPolicy(
+                PermissionMode.AUTO,
+                Set.of(), Set.of(), Set.of(),
+                PermissionPolicy.defaultDenyRules(),
+                PermissionPolicy.defaultAskRules());
+        Tool shell = fakeTool("shell", false, true);
+
+        assertInstanceOf(PermissionDecision.Deny.class,
+                policy.decide(shell, new ToolCall("c1", "shell", "{\"command\":\"rm -rf /\"}")));
+        assertInstanceOf(PermissionDecision.Allow.class,
+                policy.decide(shell, new ToolCall("c2", "shell", "{\"command\":\"mvn test\"}")));
+    }
+
+    @Test
+    void askRuleGuardsCredentialFileEvenInAutoMode() {
+        PermissionPolicy policy = new PermissionPolicy(
+                PermissionMode.AUTO,
+                Set.of(), Set.of(), Set.of(),
+                PermissionPolicy.defaultDenyRules(),
+                PermissionPolicy.defaultAskRules());
+        Tool readFile = fakeTool("read_file", true, false);
+
+        assertInstanceOf(PermissionDecision.Ask.class,
+                policy.decide(readFile, new ToolCall("c1", "read_file", "{\"path\":\".env\"}")));
+        assertInstanceOf(PermissionDecision.Allow.class,
+                policy.decide(readFile, new ToolCall("c2", "read_file", "{\"path\":\"Main.java\"}")));
+    }
 }
