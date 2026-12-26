@@ -83,8 +83,9 @@ public final class Summarizer {
                 List.of(new Message.User(prompt.toString())),
                 List.of(),
                 chunk -> { });
-        if (reply.content() == null || reply.content().isBlank()) {
-            throw new IllegalStateException("empty summary");
+        SummaryGuard.Verdict verdict = SummaryGuard.checkReply(reply.content(), !reply.toolCalls().isEmpty());
+        if (verdict instanceof SummaryGuard.Verdict.Bail b) {
+            throw new IllegalStateException(b.reason());
         }
         return reply.content();
     }

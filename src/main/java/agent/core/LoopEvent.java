@@ -40,6 +40,10 @@ public sealed interface LoopEvent {
     record Usage(int turn, ModelUsage usage) implements LoopEvent {
     }
 
+    // StopGate 拦截了过早结束，向账本注入了一条提醒（ADR 0007）
+    record GateInjected(int turn, String note) implements LoopEvent {
+    }
+
     // 检测到可能的工具死循环：attempt=1 为提醒自救，attempt=2 为强制中止
     record LoopDetected(int turn, String kind, String evidence, int attempt) implements LoopEvent {
     }
