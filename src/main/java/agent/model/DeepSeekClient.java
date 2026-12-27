@@ -320,24 +320,35 @@ public final class DeepSeekClient implements ModelClient {
      * @return
      */
     public static DeepSeekClient fromEnv() {
-        String key = System.getenv("AGENT_API_KEY");
-        if (key == null || key.isBlank()) {
-            Path envFile = Path.of(".env");
-            if (Files.isRegularFile(envFile)) {
-                try {
-                    for (String line : Files.readAllLines(envFile)) {
-                        if (line.startsWith("AGENT_API_KEY=")) {
-                            key = line.substring("AGENT_API_KEY=".length()).trim();
-                            break;
-                        }
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-        }
+        return fromEnv("deepseek-chat");
+    }
+
+    public static DeepSeekClient fromEnv(String modelName) {
+        String key = readSetting("AGENT_API_KEY");
         if (key == null || key.isBlank()) {
             throw new IllegalStateException("AGENT_API_KEY not set");
         }
-        return new DeepSeekClient(key, "https://api.deepseek.com", "deepseek-chat");
+        return new DeepSeekClient(key, "https://api.deepseek.com", modelName);
+    }
+
+    // 优先读系统环境变量，没有再读当前目录的 .env 文件
+    public static String readSetting(String name) {
+        String value = System.getenv(name);
+        if (value != null && !value.isBlank()) {
+            return value;
+        }
+        Path envFile = Path.of(".env");
+        if (Files.isRegularFile(envFile)) {
+            try {
+                String prefix = name + "=";
+                for (String line : Files.readAllLines(envFile)) {
+                    if (line.startsWith(prefix)) {
+                        return line.substring(prefix.length()).trim();
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
     }
 }
