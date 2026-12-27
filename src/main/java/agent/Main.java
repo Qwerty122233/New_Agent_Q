@@ -9,6 +9,7 @@ import agent.core.PermissionGate;
 import agent.core.PermissionMode;
 import agent.core.PermissionPolicy;
 import agent.core.ProjectContext;
+import agent.core.SessionTree;
 import agent.core.SidecarAuditor;
 import agent.core.SkillLoader;
 import agent.core.Summarizer;
@@ -129,6 +130,67 @@ public final class Main {
             String line = in.readLine();
             if (line == null || line.equals("exit")) break;
             if (line.isBlank()) continue;
+            if (line.equals("/history")) {
+                List<Message> current = loop.messages();
+                if (current.isEmpty()) {
+                    System.out.println("(当前会话为空)");
+                } else {
+                    for (int i = 0; i < current.size(); i++) {
+                        Message m = current.get(i);
+                        String label = switch (m) {
+                            case Message.User u -> "User      " + preview(u.content());
+                            case Message.Assistant a -> a.toolCalls().isEmpty()
+                                    ? "Assistant " + preview(a.content())
+                                    : "Assistant [toolCalls=" + a.toolCalls().size() + "] " + preview(a.content());
+                            case Message.ToolResult t -> (t.isError() ? "ToolErr   " : "ToolOk    ") + preview(t.content());
+                            case Message.Summary s -> "Summary   " + preview(s.text());
+                        };
+                        System.out.println("  [" + i + "] " + label);
+                    }
+                }
+                continue;
+            }
+            if (line.equals("/rewind") || line.startsWith("/rewind ")) {
+                String arg = line.length() > "/rewind".length()
+                        ? line.substring("/rewind".length()).trim()
+                        : "";//  获取读到的数字
+                int index;
+                try {
+                    index = Integer.parseInt(arg);
+                } catch (NumberFormatException e) {
+                    System.out.println("用法: /rewind <下标>（先用 /history 查看下标）");
+                    continue;
+                }
+                List<Message> current = loop.messages();
+                if (current.isEmpty()) {
+                    System.out.println("(当前会话为空)");
+                    continue;
+                }
+                if (index < 0 || index >= current.size()) {
+                    System.out.println("下标越界: " + index + "（有效范围 0.." + (current.size() - 1) + "）");
+                    continue;
+                }
+                Message target = current.get(index);
+                boolean safeTarget = target instanceof Message.User
+                        || (target instanceof Message.Assistant a && a.toolCalls().isEmpty());
+                if (!safeTarget) {
+                    System.out.println("只能回溯到 User 或无 toolCalls 的 Assistant 消息（避免拆散 tool_call/tool_result 配对）");
+                    continue;
+                }
+                List<SessionTree.Node> nodes = new ArrayList<>(current.size());
+                for (Message m : current) {
+                    nodes.add(new SessionTree.Node(null, null, m));
+                }
+                List<Message> chain = SessionTree.activeChain(nodes, index);
+                loop.replaceHistory(chain);
+                String targetPreview = switch (target) {
+                    case Message.User u -> "User " + preview(u.content());
+                    case Message.Assistant a -> "Assistant " + preview(a.content());
+                    default -> target.getClass().getSimpleName();
+                };
+                System.out.println("已回溯到 [" + index + "] " + targetPreview + "（当前共 " + chain.size() + " 条消息）");
+                continue;
+            }
             // 先把用户输入实时落盘（当前 LoopEvent 还没有 UserEntered 事件）
             safeAppend(store, new Message.User(line));
             System.out.print("agent> ");
@@ -257,6 +319,8 @@ public final class Main {
                 + ProjectContext.load(root)
                 + SkillLoader.formatCatalog(SkillLoader.discover(root));
     }
+    //把文本里面的换行符/r  /n 都换成都替换成空格‘ ’，避免输的行数特别多
+    //如果长度超过 200 字符，就只保留前 200 个字符并在末尾加上 "..."；没超过就原样返回。
     private static String preview(String text) {
         String oneLine = text.replace('\r', ' ').replace('\n', ' ');
         return oneLine.length() <= PREVIEW_CHARS ? oneLine : oneLine.substring(0, PREVIEW_CHARS) + "...";

@@ -88,6 +88,14 @@ public final class AgentLoop {
         messages.addAll(history);
     }
 
+    // 供 /rewind 切换分支使用：清空内存里的 messages 列表，再填入目标分支的 history（不删除磁盘上的 session.jsonl）。
+    public void replaceHistory(List<Message> history) {
+        messages.clear();
+        if (history != null) {
+            messages.addAll(history);
+        }
+    }
+
     // 老签名保留，给 Main 和旧测试用：薄包装，不发事件；轮数用完时仍按老契约抛异常。
     public String run(String userInput) throws Exception {
         Terminal terminal = run(userInput, e -> {
