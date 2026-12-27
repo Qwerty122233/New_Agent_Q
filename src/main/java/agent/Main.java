@@ -16,6 +16,7 @@ import agent.core.Summarizer;
 import agent.core.Terminal;
 import agent.model.DeepSeekClient;
 import agent.model.ModelClient;
+import agent.model.ModelFallback;
 import agent.store.SessionRepair;
 import agent.store.SessionStore;
 import agent.tool.*;
@@ -47,7 +48,16 @@ public final class Main {
         System.out.println(banner());//欢迎标语
         ModelClient model;
         try {
-            model = DeepSeekClient.fromEnv();
+            ModelClient primary = DeepSeekClient.fromEnv();
+            String fallbackName = DeepSeekClient.readSetting("AGENT_FALLBACK_MODEL");//读取你是否配置了“备用模型”的名字
+            if (fallbackName != null && !fallbackName.isBlank()) {
+                //用同一份 AGENT_API_KEY 和 DeepSeek 接口地址，再创建一个指定模型名（fallbackName）的 DeepSeekClient 客户端对象，当作备用模型传给 ModelFallback。
+                //用两个防止只用一个模型时，它一遇到限流、超时或宕机，整个任务就直接报错卡死
+                model = new ModelFallback(List.of(primary, DeepSeekClient.fromEnv(fallbackName)));
+                System.out.println("备用模型已启用: " + fallbackName);
+            } else {
+                model = primary;
+            }
         } catch (IllegalStateException e) {
             System.out.println("错误: " + e.getMessage() + "。请在 .env 里写 AGENT_API_KEY=sk-...");
             System.exit(1);
