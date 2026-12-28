@@ -94,6 +94,6 @@ class ShellToolTest {
 
         String result = tool.execute("{\"command\":\"" + command + "\"}");
 
-        assertTrue(result.contains("[truncated:"));
+        assertTrue(result.contains("chars truncated"));
     }
 }

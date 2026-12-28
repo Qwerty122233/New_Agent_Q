@@ -31,6 +31,12 @@ public final class ShellTool implements Tool {
             """);
     }
 
+    /**
+     * 每个工具工具真正干活的入口
+     * @param argumentsJson  大模型调用工具传来的json
+     * @return   工具执行完毕后返回给模型的文本结果
+     * @throws Exception
+     */
     @Override
     public String execute(String argumentsJson) throws Exception {
         JsonNode args = JSON.readTree(argumentsJson);
@@ -42,11 +48,11 @@ public final class ShellTool implements Tool {
         boolean windows = System.getProperty("os.name").toLowerCase().contains("win");
         ProcessBuilder builder = windows
                 ? new ProcessBuilder("cmd.exe", "/c", command)
-                : new ProcessBuilder("sh", "-c", command);
-        builder.directory(root.toFile());
-        builder.redirectErrorStream(true);
-        Process process = builder.start();
-
+                : new ProcessBuilder("sh", "-c", command);//类 unix系统都一样
+        builder.directory(root.toFile());//把即将启动的子进程的工作目录，设置为 root 所指向的目录。
+        builder.redirectErrorStream(true);//把错误输出（stderr）合并到正常输出（stdout）里
+        Process process = builder.start();//真正拉起子进程开始执行命令
+        //在后台线程里，用系统默认编码把子进程的所有输出完整读成字符串。
         Charset charset = Charset.forName(System.getProperty("native.encoding"));
         CompletableFuture<String> output = CompletableFuture.supplyAsync(() -> {
             try {
@@ -55,21 +61,20 @@ public final class ShellTool implements Tool {
                 return "failed to read output: " + e.getMessage();
             }
         });
-
+        //如果命令在这段时间内正常跑完了  finished的值就是true
         boolean finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
         if (!finished) {
-            process.descendants().forEach(ProcessHandle::destroyForcibly);
-            process.destroyForcibly();
+            process.descendants().forEach(ProcessHandle::destroyForcibly);//先把子孙进程全部杀死
+            process.destroyForcibly();//强杀process本身
             // destroyForcibly 只是发出终止信号（异步），进程不一定立刻死。
             // 不死透就返回的话，它还占着工作目录/文件句柄——等它真正退出再走。
-            process.waitFor(2, TimeUnit.SECONDS);
-            return "error: timed out after " + timeout.toSeconds() + "s";
+            process.waitFor(2, TimeUnit.SECONDS);//再等两秒
+            return "error: timed out after " + timeout.toSeconds() + "s";//给大模型返回明显的超时报错
         }
-
+        //等后台读输出的异步线程把结果交出来，最多等 5 秒
         String text = output.get(5, TimeUnit.SECONDS);
-        if (text.length() > MAX_CHARS) {
-            text = text.substring(0, MAX_CHARS) + "\n[truncated: " + text.length() + " chars total]";
-        }
+        // 使用 ShellRecord 双端封顶窗口（保留头+尾，避免长输出把末尾的报错/汇总信息砍掉）
+        text = ShellRecord.capOutput(text, MAX_CHARS);
         return "exit=" + process.exitValue() + "\n" + text;
 
     }
