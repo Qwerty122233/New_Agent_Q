@@ -29,6 +29,8 @@ public final class AgentLoop {
     private final List<Message> messages = new ArrayList<>();
     private final UsageCalibration calibration = new UsageCalibration();
     private StopGate stopGate;
+    private CompactionEconomics economics;
+    private int lastSavingPerRequest;
 
     public AgentLoop(ModelClient model, String systemPrompt, List<Tool> tools, int maxTurns) {
         this(model, systemPrompt, tools, maxTurns, (tool, call) -> true);
@@ -72,6 +74,11 @@ public final class AgentLoop {
     // 可选：挂接 ADR 0007 收尾守门员（如 TodoTool.stopGate()），null 表示不拦截
     public void setStopGate(StopGate stopGate) {
         this.stopGate = stopGate;
+    }
+
+    // 可选：挂接压缩经济学定价器（CompactionEconomics），null 表示仅按阈值触发
+    public void setCompactionEconomics(CompactionEconomics economics) {
+        this.economics = economics;
     }
 
     public double calibrationRatio() {
@@ -144,6 +151,9 @@ public final class AgentLoop {
                         }
                     });//进模型的是压缩之后的
             messages.add(assistant);//进账本的是完整消息
+            if (economics != null) {
+                economics.recordRequestServed(lastSavingPerRequest);
+            }
             last = assistant;
             emit.accept(new LoopEvent.ModelCallFinished(turn, assistant));        //模型调用结束
             if (assistant.toolCalls().isEmpty()) {
@@ -191,7 +201,7 @@ public final class AgentLoop {
                 || !TokenCounter.shouldCompact(calibrated, contextWindow, reserveTokens)) {//如果不用压缩就不压
             return projection;
         }
-        tryCompact(projection, turn, emit);
+        tryCompact(projection, calibrated, turn, emit);
         return baseProjection();
     }
 
@@ -203,13 +213,21 @@ public final class AgentLoop {
 
     // 尝试执行一次压缩事件：选切口 → 摘要 → 往账本追加 Summary。
     // 任何一步不行就静默放弃（本轮用未压缩的投影），绝不搞崩主流程。
-    private void tryCompact(List<Message> projection, int turn, java.util.function.Consumer<LoopEvent> emit) {
+    private void tryCompact(List<Message> projection, int calibratedTotal, int turn, java.util.function.Consumer<LoopEvent> emit) {
         int cut = CutPointFinder.findKeptStart(projection, keepRecentTokens);//最接近原文保留多少条？
         if (cut <= 0) {
             return;
         }
         List<Message> span = projection.subList(0, cut);
         int spanTokens = TokenCounter.estimateTokens(span);
+        if (economics != null) {
+            int remainingTurns = Math.max(1, maxTurns - turn + 1);
+            CompactionEconomics.Decision decision = economics.decide(
+                    calibratedTotal, contextWindow, spanTokens, remainingTurns);
+            if (!decision.compact()) {
+                return;
+            }
+        }
         String text;
         try {
             text = summarizer.summarize(span);
@@ -223,6 +241,11 @@ public final class AgentLoop {
         int keepLast = countLedgerKeepLast(projection.size() - cut);
         Message.Summary summary = new Message.Summary(text, keepLast);
         messages.add(summary);
+        if (economics != null) {
+            int survivingPrefix = Math.max(0, calibratedTotal - spanTokens + summaryTokens);
+            economics.recordCompacted(survivingPrefix);
+            lastSavingPerRequest = Math.max(0, spanTokens - summaryTokens);
+        }
         emit.accept(new LoopEvent.Compacted(turn, summary));
     }
 

@@ -1,6 +1,7 @@
 package agent;
 
 import agent.core.AgentLoop;
+import agent.core.CompactionEconomics;
 import agent.core.Compactor;
 import agent.core.LoopEvent;
 import agent.core.Message;
@@ -125,6 +126,7 @@ public final class Main {
         AgentLoop loop = new AgentLoop(model, systemPrompt(root), tools, MAX_TURNS, gate, chunk -> {},
                 new Compactor(4000, 30), summarizer, CONTEXT_WINDOW, RESERVE_TOKENS, KEEP_RECENT_TOKENS);
         loop.setStopGate(todoTool.stopGate());
+        loop.setCompactionEconomics(new CompactionEconomics());
 
         SessionStore store = new SessionStore(Path.of("session.jsonl"));//在指定文件下面存档
         List<Message> history = SessionRepair.repairOrphanedToolCalls(store.load());//加载并修复悬空 tool_call
