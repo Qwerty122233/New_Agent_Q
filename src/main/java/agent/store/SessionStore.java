@@ -1,6 +1,7 @@
 package agent.store;
 
 import agent.core.Message;
+import agent.core.SessionTree;
 import agent.core.ToolCall;
 
 import java.io.IOException;
@@ -57,7 +58,51 @@ public final class SessionStore {
         return messages;
     }
 
+    // 把一条带树节点元数据（uuid / parentUuid）的消息追加到会话文件末尾。
+    public void appendNode(SessionTree.Node node) throws IOException {
+        if (file.getParent() != null) {
+            Files.createDirectories(file.getParent());
+        }
+        Files.writeString(file, toLine(node) + "\n",
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    }
+
+    // 读回全部树节点。旧格式行没有 uuid / parentUuid 时对应字段为 null，完全向后兼容。
+    //  里面 节点格式是SessionTree.Node(uuid, parentUuid, message)
+    public List<SessionTree.Node> loadNodes() {
+        List<SessionTree.Node> nodes = new ArrayList<>();
+        //如果 file 不存在，或者它不是一个普通文件（比如是个文件夹），就直接结束当前方法
+        if (!Files.isRegularFile(file)) {
+            return nodes;
+        }
+        try {
+            for (String line : Files.readAllLines(file)) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                try {
+                    nodes.add(nodeFromLine(line));
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (IOException e) {
+            return nodes;
+        }
+        return nodes;
+    }
+
     // ========== 序列化：Message → 一行 JSON ==========
+
+    String toLine(SessionTree.Node node) {
+        ObjectNode json = toJsonNode(node.message());
+        if (node.uuid() != null && !node.uuid().isBlank()) {
+            json.put("uuid", node.uuid());
+        }
+        if (node.parentUuid() != null && !node.parentUuid().isBlank()) {
+            json.put("parentUuid", node.parentUuid());
+        }
+        return json.toString();
+    }
 
     // 包私有，方便测试。三种消息各一种格式：
     //   user        {"type":"user","content":"..."}
@@ -65,6 +110,10 @@ public final class SessionStore {
     //   tool_result {"type":"tool_result","toolCallId":"...","content":"..."}
     //进的是Java对象   出的是Json字符串
     String toLine(Message message) {
+        return toJsonNode(message).toString();
+    }
+
+    private ObjectNode toJsonNode(Message message) {
         ObjectNode node = JSON.createObjectNode();
         switch (message) {
             case Message.User u -> {
@@ -101,11 +150,19 @@ public final class SessionStore {
                 node.put("keepLast", s.keepLast());
             }
         }
-        return node.toString();
+        return node;
     }
 
     // ========== 反序列化：一行 JSON → Message ==========
 
+    SessionTree.Node nodeFromLine(String line) throws Exception {
+        JsonNode node = JSON.readTree(line);
+        String uuid = node.path("uuid").isTextual() ? node.path("uuid").asText() : null;
+        String parentUuid = node.path("parentUuid").isTextual() ? node.path("parentUuid").asText() : null;
+        Message message = fromLine(line);
+        return new SessionTree.Node(uuid, parentUuid, message);
+    }
+    //将String转化为  Message里面类的类型
     Message fromLine(String line) throws Exception {
         JsonNode node = JSON.readTree(line);
         String type = node.path("type").asText("");
