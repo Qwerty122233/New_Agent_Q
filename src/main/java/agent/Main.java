@@ -95,6 +95,8 @@ public final class Main {
         tools.add(new TaskTool(model, baseTools, 8));
 
         PermissionMode mode = parseMode(args); //启动模式  主要是用来询问怎么使用工具的
+        String printPrompt = parsePrintPrompt(args);
+        boolean headless = printPrompt != null;
         boolean sidecarEnabled = hasFlag(args, "--sidecar");//检查这次工具调用本事是不是危险的
         SidecarAuditor auditor = sidecarEnabled ? new SidecarAuditor(model) : null;
         PermissionPolicy policy = new PermissionPolicy(
@@ -113,6 +115,10 @@ public final class Main {
                 if (auditor != null && !tool.readOnly()) {
                     SidecarAuditor.Risk risk = auditor.assess(call);
                     if (risk == SidecarAuditor.Risk.HIGH) {
+                        if (headless) {
+                            System.out.println("  [安全审计 HIGH] 拒绝执行 " + call.name() + " (headless 模式不支持交互确认)");
+                            yield false;
+                        }
                         synchronized (in) {
                             System.out.print("  [安全审计 HIGH] 允许执行 " + call.name() + " " + call.arguments() + " ? [y/n] ");
                             try {
@@ -130,6 +136,10 @@ public final class Main {
                 yield false;
             }
             case PermissionDecision.Ask a -> {
+                if (headless) {
+                    System.out.println("  [拒绝] " + call.name() + " (headless 模式不支持交互确认: " + a.reason() + ")");
+                    yield false;
+                }
                 // 加锁防止 ASK 模式下并发只读工具同时抢读 System.in
                 synchronized (in) {
                     System.out.print("允许执行 " + call.name() + " " + call.arguments() + " (" + a.reason() + ") ? [y/n] ");
@@ -150,6 +160,67 @@ public final class Main {
                 new Compactor(4000, 30), summarizer, CONTEXT_WINDOW, RESERVE_TOKENS, KEEP_RECENT_TOKENS);
         loop.setStopGate(todoTool.stopGate());
         loop.setCompactionEconomics(new CompactionEconomics());
+
+        //-------------单次执行模式-------------
+        if (headless) {
+            if (printPrompt.isBlank()) {
+                System.out.println("用法: --print \"<你的问题>\"");
+                System.exit(1);
+                return;
+            }
+            boolean[] needNewline = {false};
+            boolean[] inReasoning = {false};
+            Terminal terminal = loop.run(printPrompt, event -> {
+                switch (event) {
+                    case LoopEvent.ReasoningDelta e -> {
+                        if (!inReasoning[0]) {
+                            System.out.print("[思考] ");
+                            inReasoning[0] = true;
+                        }
+                        System.out.print(e.text());
+                        needNewline[0] = true;
+                    }
+                    case LoopEvent.TextDelta e -> {
+                        if (inReasoning[0]) {
+                            System.out.println();
+                            inReasoning[0] = false;
+                        }
+                        System.out.print(e.text());
+                        needNewline[0] = true;
+                    }
+                    case LoopEvent.ToolCallStarted e -> {
+                        if (needNewline[0]) {
+                            System.out.println();
+                            needNewline[0] = false;
+                        }
+                        System.out.println("  -> 调用 " + e.call().name() + " " + preview(e.call().arguments()));
+                    }
+                    case LoopEvent.ToolCallFinished e -> {
+                        String label = e.result().isError() ? "  <- 错误 " : "  <- 结果 ";
+                        System.out.println(label + preview(e.result().content()));
+                    }
+                    case LoopEvent.LoopDetected e -> {
+                        if (needNewline[0]) {
+                            System.out.println();
+                            needNewline[0] = false;
+                        }
+                        System.out.println("  [循环检测 #" + e.attempt() + "] " + e.kind() + ": " + e.evidence());
+                    }
+                    default -> {
+                    }
+                }
+            });
+            if (needNewline[0]) {
+                System.out.println();
+            }
+            if (terminal.reason() == Terminal.Reason.MAX_TURNS) {
+                System.out.println("[提示] 本轮已达到最大轮数上限。");
+            } else if (terminal.reason() == Terminal.Reason.ABORTED) {
+                System.out.println("[提示] 检测到重复死循环，已中止本轮。");
+            }
+            return;
+        }
+        //-------------单次执行模式-------------
 
         SessionStore store = new SessionStore(Path.of("session.jsonl"));//在指定文件下面存档
         List<SessionTree.Node> treeNodes = new ArrayList<>(store.loadNodes());
@@ -365,6 +436,19 @@ public final class Main {
             System.out.println("[警告] 未知 AGENT_REASONING_REPLAY=" + raw + "，使用 NEVER");
             return ModelFallback.ReasoningReplayPolicy.NEVER;
         }
+    }
+
+    // 解析单次执行模式参数：--print "<prompt>" 或 -p "<prompt>"；未传返回 null，传了但缺值返回空串。
+    static String parsePrintPrompt(String[] args) {
+        if (args == null) {
+            return null;
+        }
+        for (int i = 0; i < args.length; i++) {
+            if ("--print".equals(args[i]) || "-p".equals(args[i])) {
+                return (i + 1 < args.length) ? args[i + 1] : "";
+            }
+        }
+        return null;
     }
 
     // 解析启动参数里的 --mode <plan|default|ask|auto>，缺省为 DEFAULT；未知值回落 DEFAULT（保守）
