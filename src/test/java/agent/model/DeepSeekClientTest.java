@@ -132,4 +132,34 @@ class DeepSeekClientTest {
         assertEquals("", DeepSeekClient.extractReasoning(
                 JSON.readTree("{\"reasoning_content\":null}")));
     }
+
+    @Test
+    void respectsReasoningReplayPolicyInRequestBody() throws Exception {
+        //攒两个回复   普通回复  和  调工具的回复
+        Message.Assistant plainWithReasoning = new Message.Assistant("answer", List.of(), "plain thought");
+        Message.Assistant toolWithReasoning = new Message.Assistant("",
+                List.of(new ToolCall("c1", "read_file", "{}")), "tool thought");
+        List<Message> history = List.of(plainWithReasoning, toolWithReasoning);
+
+        // NEVER（默认）：两条都不回放 reasoning_content，保前缀字节稳定
+        DeepSeekClient never = new DeepSeekClient("k", "https://api.example.com", "m", 1,
+                ModelFallback.ReasoningReplayPolicy.NEVER);
+        var neverMsgs = JSON.readTree(never.buildRequestBody("sys", history, List.of())).path("messages");
+        assertFalse(neverMsgs.get(1).has("reasoning_content"));
+        assertFalse(neverMsgs.get(2).has("reasoning_content"));
+
+        // TOOL_CALL_TURNS：仅带 toolCalls 的轮次回放
+        DeepSeekClient toolOnly = new DeepSeekClient("k", "https://api.example.com", "m", 1,
+                ModelFallback.ReasoningReplayPolicy.TOOL_CALL_TURNS);
+        var toolOnlyMsgs = JSON.readTree(toolOnly.buildRequestBody("sys", history, List.of())).path("messages");
+        assertFalse(toolOnlyMsgs.get(1).has("reasoning_content"));
+        assertEquals("tool thought", toolOnlyMsgs.get(2).path("reasoning_content").asText());
+
+        // ALWAYS：两条都回放
+        DeepSeekClient always = new DeepSeekClient("k", "https://api.example.com", "m", 1,
+                ModelFallback.ReasoningReplayPolicy.ALWAYS);
+        var alwaysMsgs = JSON.readTree(always.buildRequestBody("sys", history, List.of())).path("messages");
+        assertEquals("plain thought", alwaysMsgs.get(1).path("reasoning_content").asText());
+        assertEquals("tool thought", alwaysMsgs.get(2).path("reasoning_content").asText());
+    }
 }

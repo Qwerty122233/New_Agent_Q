@@ -34,18 +34,30 @@ public final class DeepSeekClient implements ModelClient {
     private final String baseUrl; //https://api.deepseek.com
     private final String model;  //例如 deepseek-chat
     private final long backoffBaseMs;   // 退避基数：第 n 次重试前等 backoffBaseMs << (n-1) 毫秒
+    private final ModelFallback.ReasoningReplayPolicy replayPolicy;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(20)).build();
 
     public DeepSeekClient(String apiKey, String baseUrl, String model) {
-        this(apiKey, baseUrl, model, 1000);
+        this(apiKey, baseUrl, model, 1000, ModelFallback.ReasoningReplayPolicy.NEVER);
+    }
+
+    public DeepSeekClient(String apiKey, String baseUrl, String model,
+                          ModelFallback.ReasoningReplayPolicy replayPolicy) {
+        this(apiKey, baseUrl, model, 1000, replayPolicy);
     }
 
     // 包私有构造器：测试传几毫秒的基数，免得重试测试真的等上好几秒
     DeepSeekClient(String apiKey, String baseUrl, String model, long backoffBaseMs) {
+        this(apiKey, baseUrl, model, backoffBaseMs, ModelFallback.ReasoningReplayPolicy.NEVER);
+    }
+
+    DeepSeekClient(String apiKey, String baseUrl, String model, long backoffBaseMs,
+                   ModelFallback.ReasoningReplayPolicy replayPolicy) {
         this.apiKey = apiKey;
         this.baseUrl = baseUrl;
         this.model = model;
         this.backoffBaseMs = backoffBaseMs;
+        this.replayPolicy = replayPolicy == null ? ModelFallback.ReasoningReplayPolicy.NEVER : replayPolicy;
     }
 
     // 旧签名保留：不想要实时回调的调用方（AgentLoop、老测试）传个空回调即可
@@ -129,9 +141,10 @@ public final class DeepSeekClient implements ModelClient {
             throw new ApiException(response.statusCode(),
                     error.substring(0, Math.min(500, error.length())));
         }
-
-        StringBuilder content = new StringBuilder();
-        List<ToolCallAccumulator> pendingCalls = new ArrayList<>();
+//-------------这段代码负责把大模型返回的 SSE 流式碎片“一边实时推出去显示，一边在本地重新拼成一条完整的 Message.Assistant”------------------------------
+        StringBuilder content = new StringBuilder();//模型正式回复的正文
+        StringBuilder reasoningBuffer = new StringBuilder();//推理模型的思考过程
+        List<ToolCallAccumulator> pendingCalls = new ArrayList<>(); //模型发起的工具调用
 
         try (BufferedReader in = new BufferedReader(new InputStreamReader(response.body(), java.nio.charset.StandardCharsets.UTF_8))) {
             for (String line = in.readLine(); line != null; line = in.readLine()) {
@@ -145,12 +158,13 @@ public final class DeepSeekClient implements ModelClient {
                 JsonNode chunk = JSON.readTree(payload);
                 JsonNode usageNode = chunk.path("usage");
                 if (usageNode.isObject()) {
-                    onUsage.accept(parseUsage(usageNode));
+                    onUsage.accept(parseUsage(usageNode));//AgentLoop层接住了他？
                 }
-                JsonNode delta = chunk.path("choices").path(0).path("delta");
+                JsonNode delta = chunk.path("choices").path(0).path("delta");//增量内容
 
-                String reasoning = extractReasoning(delta);
+                String reasoning = extractReasoning(delta);//推理模型才有的  思考过程碎片
                 if (!reasoning.isEmpty()) {
+                    reasoningBuffer.append(reasoning);
                     onReasoning.accept(reasoning);
                 }
 
@@ -169,20 +183,20 @@ public final class DeepSeekClient implements ModelClient {
                 }
             }
         }
-
-        List<ToolCall> calls = pendingCalls.stream().map(ToolCallAccumulator::finish).toList();
-        return new Message.Assistant(content.length() == 0 ? null : content.toString(), calls);
+        List<ToolCall> calls = pendingCalls.stream().map(ToolCallAccumulator::finish).toList();//每个元素调用 .finish() 后，变成 ToolCall.java
+        return new Message.Assistant(
+                content.length() == 0 ? null : content.toString(),
+                calls,
+                reasoningBuffer.toString());
     }
-
+//-----------------------------------------------------------------------------------------
     // API 返回的 HTTP 错误，带状态码——重试层靠它判断"要不要再来一次"
     private static final class ApiException extends RuntimeException {
         final int statusCode;
-
         ApiException(int statusCode, String body) {
             super("API error " + statusCode + ": " + body);
             this.statusCode = statusCode;
         }
-
         boolean retryable() {
             return statusCode == 429 || statusCode >= 500;
         }
@@ -233,8 +247,8 @@ public final class DeepSeekClient implements ModelClient {
     String buildRequestBody(String systemPrompt, List<Message> messages, List<ToolSpec> tools) throws Exception {
         return buildRequestBody(systemPrompt, messages, tools, false);
     }
-
     // stream=true 时响应变成 SSE 行流；false 是老的一次性 JSON（留给测试和非流式场景）
+    //最后一个参数是流氏输出
     String buildRequestBody(String systemPrompt, List<Message> messages, List<ToolSpec> tools, boolean stream) throws Exception {
         ObjectNode root = JSON.createObjectNode();
         root.put("model", model);
@@ -259,6 +273,11 @@ public final class DeepSeekClient implements ModelClient {
                 case Message.Assistant a -> {
                     m.put("role", "assistant");
                     m.put("content", a.content());
+                    // 默认 NEVER 不回放，保证前缀字节稳定并避免推理链撑爆上下文
+                    if (shouldReplayReasoning(a)) {
+                        m.put("reasoning_content", a.reasoningContent());
+                    }
+                    //把 Message.Assistant 里的工具调用列表，序列化成 OpenAI/DeepSeek API 要求的 tool_calls JSON 格式
                     if (!a.toolCalls().isEmpty()) {
                         ArrayNode calls = m.putArray("tool_calls");
                         for (ToolCall call : a.toolCalls()) {
@@ -314,21 +333,36 @@ public final class DeepSeekClient implements ModelClient {
         return new Message.Assistant(content, toolCalls);
     }
 
+    //决定在下一轮发请求时，要不要把上一轮推理模型（assistant）的思考过程 reasoning_content 一并塞回历史消息里传给模型
+    private boolean shouldReplayReasoning(Message.Assistant a) {
+        if (a.reasoningContent() == null || a.reasoningContent().isEmpty()) {
+            return false;
+        }
+        return switch (replayPolicy) {
+            case NEVER -> false;
+            case TOOL_CALL_TURNS -> !a.toolCalls().isEmpty();
+            case ALWAYS -> true;
+        };
+    }
     /**
      * 先看系统环境变量"AGENT_API_KEY" 没有再读当前目录的.env文件，都没有就抛异常。这样密钥不会出现在代码
      * 也不会被提交到git中
      * @return
      */
     public static DeepSeekClient fromEnv() {
-        return fromEnv("deepseek-chat");
+        return fromEnv("deepseek-chat", ModelFallback.ReasoningReplayPolicy.NEVER);
     }
 
     public static DeepSeekClient fromEnv(String modelName) {
+        return fromEnv(modelName, ModelFallback.ReasoningReplayPolicy.NEVER);
+    }
+
+    public static DeepSeekClient fromEnv(String modelName, ModelFallback.ReasoningReplayPolicy replayPolicy) {
         String key = readSetting("AGENT_API_KEY");
         if (key == null || key.isBlank()) {
             throw new IllegalStateException("AGENT_API_KEY not set");
         }
-        return new DeepSeekClient(key, "https://api.deepseek.com", modelName);
+        return new DeepSeekClient(key, "https://api.deepseek.com", modelName, replayPolicy);
     }
 
     // 优先读系统环境变量，没有再读当前目录的 .env 文件

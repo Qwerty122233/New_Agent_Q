@@ -15,6 +15,7 @@ import agent.core.SidecarAuditor;
 import agent.core.SkillLoader;
 import agent.core.Summarizer;
 import agent.core.Terminal;
+import agent.core.WorkflowRunner;
 import agent.model.DeepSeekClient;
 import agent.model.ModelClient;
 import agent.model.ModelFallback;
@@ -29,6 +30,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Consumer;
 
 public final class Main {
@@ -49,15 +51,20 @@ public final class Main {
         System.out.println(banner());//欢迎标语
         ModelClient model;
         try {
-            ModelClient primary = DeepSeekClient.fromEnv();
+            ModelFallback.ReasoningReplayPolicy replayPolicy = parseReplayPolicy(
+                    DeepSeekClient.readSetting("AGENT_REASONING_REPLAY"));
+            ModelClient primary = DeepSeekClient.fromEnv("deepseek-chat", replayPolicy);
             String fallbackName = DeepSeekClient.readSetting("AGENT_FALLBACK_MODEL");//读取你是否配置了“备用模型”的名字
             if (fallbackName != null && !fallbackName.isBlank()) {
                 //用同一份 AGENT_API_KEY 和 DeepSeek 接口地址，再创建一个指定模型名（fallbackName）的 DeepSeekClient 客户端对象，当作备用模型传给 ModelFallback。
                 //用两个防止只用一个模型时，它一遇到限流、超时或宕机，整个任务就直接报错卡死
-                model = new ModelFallback(List.of(primary, DeepSeekClient.fromEnv(fallbackName)));
+                model = new ModelFallback(List.of(primary, DeepSeekClient.fromEnv(fallbackName, replayPolicy)), replayPolicy);
                 System.out.println("备用模型已启用: " + fallbackName);
             } else {
                 model = primary;
+            }
+            if (replayPolicy != ModelFallback.ReasoningReplayPolicy.NEVER) {
+                System.out.println("reasoning 回放策略: " + replayPolicy);
             }
         } catch (IllegalStateException e) {
             System.out.println("错误: " + e.getMessage() + "。请在 .env 里写 AGENT_API_KEY=sk-...");
@@ -65,6 +72,22 @@ public final class Main {
             return;
         }
         Path root = Path.of("").toAbsolutePath();
+//------------------------------workflow模式 ---------------------------
+        if (hasFlag(args, "--workflow")) {
+            Path journalFile = Path.of("workflow.jsonl");
+            List<WorkflowRunner.Step> steps = List.of(
+                    new WorkflowRunner.Step("列出当前项目有哪些核心模块，简短回答。"),
+                    new WorkflowRunner.Step("用一句话概括 AgentLoop 的职责。"),
+                    new WorkflowRunner.Step("用一句话给出这个项目的架构特点。")
+            );
+            System.out.println("工作流模式启动（日志: " + journalFile + "）");
+            WorkflowRunner runner = WorkflowRunner.fromFile(model, journalFile);
+            List<String> outputs = runner.run(steps);
+            for (int i = 0; i < outputs.size(); i++) {
+                System.out.println("[step " + i + "] " + outputs.get(i));
+            }
+            return;
+        }
         List<Tool> baseTools = List.of(new ReadFileTool(root), new WriteFileTool(root), new EditTool(root), new GlobTool(root), new GrepTool(root), new ShellTool(root, Duration.ofSeconds(30)));
         TodoTool todoTool = new TodoTool();
         List<Tool> tools = new ArrayList<>(baseTools);
@@ -129,10 +152,21 @@ public final class Main {
         loop.setCompactionEconomics(new CompactionEconomics());
 
         SessionStore store = new SessionStore(Path.of("session.jsonl"));//在指定文件下面存档
-        List<Message> history = SessionRepair.repairOrphanedToolCalls(store.load());//加载并修复悬空 tool_call
-        if (!history.isEmpty()) { //如果没有对话历史就不用塞进去
-            loop.restore(history);//把历史塞进AgentLoop的消息列表，模型下次调用就能看到前文
-            System.out.println("已恢复上次会话（" + history.size() + " 条消息）");
+        List<SessionTree.Node> treeNodes = new ArrayList<>(store.loadNodes());
+        List<Integer> activeNodeIndices = new ArrayList<>();
+        String[] activeUuid = {null};
+        if (!treeNodes.isEmpty()) {
+            // 方案 A：重启默认以文件最后一条记录为活跃叶子节点，沿 parentUuid 回溯恢复当前分支
+            int tipIndex = treeNodes.size() - 1;
+            activeNodeIndices.addAll(activeChainIndices(treeNodes, tipIndex));
+            activeUuid[0] = treeNodes.get(tipIndex).key();//下一条信息挂
+            List<Message> activeMessages = SessionTree.activeChain(treeNodes, tipIndex);
+            List<Message> history = SessionRepair.repairOrphanedToolCalls(activeMessages);//加载并修复悬空 tool_call
+            //history就是所有需要的历史内容
+            if (!history.isEmpty()) {
+                loop.restore(history);//把当前分支历史塞进AgentLoop的消息列表，模型下次调用就能看到前文
+                System.out.println("已恢复上次会话（" + history.size() + " 条消息）");
+            }
         }
 
         System.out.println("输入 exit 退出");
@@ -162,6 +196,7 @@ public final class Main {
                 }
                 continue;
             }
+            //------------------------------------- rewind 部分--------------------------------------------
             if (line.equals("/rewind") || line.startsWith("/rewind ")) {
                 String arg = line.length() > "/rewind".length()
                         ? line.substring("/rewind".length()).trim()
@@ -189,11 +224,23 @@ public final class Main {
                     System.out.println("只能回溯到 User 或无 toolCalls 的 Assistant 消息（避免拆散 tool_call/tool_result 配对）");
                     continue;
                 }
-                List<SessionTree.Node> nodes = new ArrayList<>(current.size());
-                for (Message m : current) {
-                    nodes.add(new SessionTree.Node(null, null, m));
+                List<Message> chain;
+                //activeNodeIndices 负责把 /history 里看到的下标，精准翻译成 treeNodes 里的真实下标。
+                if (activeNodeIndices.size() == current.size()) {
+                    int tipTreeIndex = activeNodeIndices.get(index);
+                    List<Integer> nextIndices = activeChainIndices(treeNodes, tipTreeIndex);
+                    activeNodeIndices.clear();
+                    activeNodeIndices.addAll(nextIndices);
+                    activeUuid[0] = treeNodes.get(tipTreeIndex).key();
+                    chain = SessionTree.activeChain(treeNodes, tipTreeIndex);
+                } else {
+                    List<SessionTree.Node> nodes = new ArrayList<>(current.size());
+                    for (Message m : current) {
+                        nodes.add(new SessionTree.Node(null, null, m));
+                    }
+                    chain = SessionTree.activeChain(nodes, index);
+                    activeUuid[0] = SessionTree.fingerprint(target);
                 }
-                List<Message> chain = SessionTree.activeChain(nodes, index);
                 loop.replaceHistory(chain);
                 String targetPreview = switch (target) {
                     case Message.User u -> "User " + preview(u.content());
@@ -203,11 +250,12 @@ public final class Main {
                 System.out.println("已回溯到 [" + index + "] " + targetPreview + "（当前共 " + chain.size() + " 条消息）");
                 continue;
             }
+            //---------------------------------------------------------------------------------------------
             // 先把用户输入实时落盘（当前 LoopEvent 还没有 UserEntered 事件）
-            safeAppend(store, new Message.User(line));
+            safeAppendNode(store, treeNodes, activeNodeIndices, activeUuid, new Message.User(line));
             System.out.print("agent> ");
-            boolean[] needNewline = {false};
-            boolean[] inReasoning = {false};
+            boolean[] needNewline = {false};//光标现在是不是停在流式文字末尾、还没换行
+            boolean[] inReasoning = {false};//现在是不是正在打印模型的思考过程
             Consumer<LoopEvent> onEvent = event -> {
                 switch (event) {
                     case LoopEvent.ReasoningDelta e -> {
@@ -233,9 +281,9 @@ public final class Main {
                             needNewline[0] = false;
                         }
                         System.out.println("  == 压缩摘要 " + preview(e.summary().text()));
-                        safeAppend(store, e.summary());
+                        safeAppendNode(store, treeNodes, activeNodeIndices, activeUuid, e.summary());
                     }
-                    case LoopEvent.ModelCallFinished e -> safeAppend(store, e.message());
+                    case LoopEvent.ModelCallFinished e -> safeAppendNode(store, treeNodes, activeNodeIndices, activeUuid, e.message());
                     case LoopEvent.ToolCallStarted e -> {
                         if (needNewline[0]) {
                             System.out.println();
@@ -246,7 +294,7 @@ public final class Main {
                     case LoopEvent.ToolCallFinished e -> {
                         String label = e.result().isError() ? "  <- 错误 " : "  <- 结果 ";
                         System.out.println(label + preview(e.result().content()));
-                        safeAppend(store, e.result());
+                        safeAppendNode(store, treeNodes, activeNodeIndices, activeUuid, e.result());
                     }
                     case LoopEvent.Usage e -> {
                         if (needNewline[0]) {
@@ -305,6 +353,20 @@ public final class Main {
         return false;
     }
 
+    // 解析 .env / 环境变量 AGENT_REASONING_REPLAY（默认 NEVER，未知值保守回落 NEVER）
+    //
+    private static ModelFallback.ReasoningReplayPolicy parseReplayPolicy(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return ModelFallback.ReasoningReplayPolicy.NEVER;
+        }
+        try {
+            return ModelFallback.ReasoningReplayPolicy.valueOf(raw.trim().toUpperCase());
+        } catch (IllegalArgumentException e) {
+            System.out.println("[警告] 未知 AGENT_REASONING_REPLAY=" + raw + "，使用 NEVER");
+            return ModelFallback.ReasoningReplayPolicy.NEVER;
+        }
+    }
+
     // 解析启动参数里的 --mode <plan|default|ask|auto>，缺省为 DEFAULT；未知值回落 DEFAULT（保守）
     private static PermissionMode parseMode(String[] args) {
         if (args == null) {
@@ -336,6 +398,39 @@ public final class Main {
     private static String preview(String text) {
         String oneLine = text.replace('\r', ' ').replace('\n', ' ');
         return oneLine.length() <= PREVIEW_CHARS ? oneLine : oneLine.substring(0, PREVIEW_CHARS) + "...";
+    }
+
+    // 从指定叶子下标沿着 SessionTree.parentIndex 回溯到根，返回正序的树节点下标链。
+    private static List<Integer> activeChainIndices(List<SessionTree.Node> nodes, int tipIndex) {
+        if (nodes == null || nodes.isEmpty() || tipIndex < 0 || tipIndex >= nodes.size()) {
+            return List.of();
+        }
+        List<Integer> reversed = new ArrayList<>();
+        int cur = tipIndex;
+        while (cur >= 0) {
+            reversed.add(cur);
+            cur = SessionTree.parentIndex(nodes, cur);
+        }
+        java.util.Collections.reverse(reversed);
+        return reversed;
+    }
+
+    // 实时落盘树节点：为新消息生成唯一 uuid，挂到 activeUuid 之下，使 /rewind 后继续聊天能形成真正的持久化分叉。
+    private static void safeAppendNode(SessionStore store,
+                                       List<SessionTree.Node> treeNodes,
+                                       List<Integer> activeNodeIndices,
+                                       String[] activeUuid,
+                                       Message message) {
+        String uuid = UUID.randomUUID().toString();
+        SessionTree.Node node = new SessionTree.Node(uuid, activeUuid[0], message);
+        treeNodes.add(node);
+        activeNodeIndices.add(treeNodes.size() - 1);
+        activeUuid[0] = uuid;
+        try {
+            store.appendNode(node);
+        } catch (java.io.IOException e) {
+            System.err.println("[警告] 会话写入失败: " + e.getMessage());
+        }
     }
 
     // 实时落盘辅助：Consumer<LoopEvent> 不能抛受检异常（IOException），所以在这里接住。

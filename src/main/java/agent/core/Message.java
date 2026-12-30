@@ -6,12 +6,17 @@ public sealed interface Message {
     record User(String content) implements Message {
     }
 
-    record Assistant(String content, List<ToolCall> toolCalls) implements Message {
-        public  Assistant{
-            content = content == null ? "" :content;
+    record Assistant(String content, List<ToolCall> toolCalls, String reasoningContent) implements Message {
+        public Assistant {
+            content = content == null ? "" : content;
             toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
+            reasoningContent = reasoningContent == null ? "" : reasoningContent;
         }
 
+        // 兼容旧 2 参构造：不传思考链时默认空串
+        public Assistant(String content, List<ToolCall> toolCalls) {
+            this(content, toolCalls, "");
+        }
     }
     record ToolResult(String toolCallId, String content, boolean isError) implements Message {
         // 兼容老调用：不传 isError 时默认成功（false）

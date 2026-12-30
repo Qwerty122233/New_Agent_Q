@@ -1,10 +1,12 @@
 package agent.store;
 
 import agent.core.Message;
+import agent.core.SessionTree;
 import agent.core.ToolCall;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
@@ -100,5 +102,29 @@ class SessionStoreTest {
         assertEquals(text, summary.text());
         assertEquals(8, summary.keepLast());
         assertEquals(1, Files.readAllLines(sessionFile()).size());   // 多行文本仍然只占文件里的一行
+    }
+
+    // 测什么：树节点 appendNode / loadNodes 保留 uuid 与 parentUuid，且兼容没有这两个字段的旧行
+    @Test
+    void nodeRoundTripAndLegacyCompatibility() throws Exception {
+        SessionStore store = new SessionStore(sessionFile());
+        store.append(new Message.User("legacy"));
+        Message.User u1 = new Message.User("q1");
+        Message.Assistant a1 = new Message.Assistant("a1", List.of());
+        Message.User u2New = new Message.User("forked q2");
+
+        store.appendNode(new SessionTree.Node("n1", null, u1));
+        store.appendNode(new SessionTree.Node("n2", "n1", a1));
+        store.appendNode(new SessionTree.Node("n3", "n1", u2New));
+
+        List<SessionTree.Node> nodes = store.loadNodes();
+        assertEquals(4, nodes.size());
+        assertNull(nodes.get(0).uuid());
+        assertNull(nodes.get(0).parentUuid());
+        assertEquals("n1", nodes.get(1).uuid());
+        assertEquals("n2", nodes.get(2).uuid());
+        assertEquals("n1", nodes.get(2).parentUuid());
+        assertEquals("n1", nodes.get(3).parentUuid());
+        assertEquals(List.of(new Message.User("legacy"), u1, u2New), SessionTree.activeChain(nodes, 3));
     }
 }
