@@ -19,6 +19,7 @@ import agent.core.WorkflowRunner;
 import agent.model.DeepSeekClient;
 import agent.model.ModelClient;
 import agent.model.ModelFallback;
+import agent.model.ModelProvider;
 import agent.store.SessionRepair;
 import agent.store.SessionStore;
 import agent.tool.*;
@@ -50,18 +51,34 @@ public final class Main {
     public static void main(String[] args) throws Exception {
         System.out.println(banner());//欢迎标语
         ModelClient model;
+        //------------ModelProvider 接线----------------------------------
         try {
             ModelFallback.ReasoningReplayPolicy replayPolicy = parseReplayPolicy(
-                    DeepSeekClient.readSetting("AGENT_REASONING_REPLAY"));
-            ModelClient primary = DeepSeekClient.fromEnv("deepseek-chat", replayPolicy);
+                    DeepSeekClient.readSetting("AGENT_REASONING_REPLAY"));//replayPolicy是 要不要把上一轮思考链reasoning_content回放给模型
+            String providerName = DeepSeekClient.readSetting("AGENT_PROVIDER");//读主模型用哪家厂商（如deepseek/openai)
+            ModelProvider.Spec primarySpec = ModelProvider.resolveSpec(providerName);
+            ModelClient primary = ModelProvider.createFromEnv(replayPolicy);//真正创建主模型客户端对象
+            String fallbackProvider = DeepSeekClient.readSetting("AGENT_FALLBACK_PROVIDER");//读“备用模型”用哪家厂商？
             String fallbackName = DeepSeekClient.readSetting("AGENT_FALLBACK_MODEL");//读取你是否配置了“备用模型”的名字
-            if (fallbackName != null && !fallbackName.isBlank()) {
-                //用同一份 AGENT_API_KEY 和 DeepSeek 接口地址，再创建一个指定模型名（fallbackName）的 DeepSeekClient 客户端对象，当作备用模型传给 ModelFallback。
-                //用两个防止只用一个模型时，它一遇到限流、超时或宕机，整个任务就直接报错卡死
-                model = new ModelFallback(List.of(primary, DeepSeekClient.fromEnv(fallbackName, replayPolicy)), replayPolicy);
-                System.out.println("备用模型已启用: " + fallbackName);
+            if ((fallbackName != null && !fallbackName.isBlank())
+                    || (fallbackProvider != null && !fallbackProvider.isBlank())) {
+                //用同一份 AGENT_API_KEY（或独立的 AGENT_FALLBACK_API_KEY），创建备用模型（支持跨厂商兜底）
+                String fbProvider = (fallbackProvider == null || fallbackProvider.isBlank())
+                        ? primarySpec.name()
+                        : fallbackProvider;
+                String fbKey = DeepSeekClient.readSetting("AGENT_FALLBACK_API_KEY");
+                if (fbKey == null || fbKey.isBlank()) {
+                    fbKey = DeepSeekClient.readSetting("AGENT_API_KEY");
+                }
+                String fbBaseUrl = DeepSeekClient.readSetting("AGENT_FALLBACK_BASE_URL");
+                ModelClient fallback = ModelProvider.create(fbProvider, fbKey, fbBaseUrl, fallbackName, replayPolicy);
+                model = new ModelFallback(List.of(primary, fallback), replayPolicy);
+                System.out.println("备用模型已启用: " + fbProvider + " / " + (fallbackName == null ? "默认" : fallbackName));
             } else {
                 model = primary;
+            }
+            if (!"deepseek".equals(primarySpec.name())) {
+                System.out.println("模型厂商: " + primarySpec.name());
             }
             if (replayPolicy != ModelFallback.ReasoningReplayPolicy.NEVER) {
                 System.out.println("reasoning 回放策略: " + replayPolicy);
@@ -71,6 +88,7 @@ public final class Main {
             System.exit(1);
             return;
         }
+        //------------ModelProvider 接线------------
         Path root = Path.of("").toAbsolutePath();
 //------------------------------workflow模式 ---------------------------
         if (hasFlag(args, "--workflow")) {
