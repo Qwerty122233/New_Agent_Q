@@ -3,6 +3,7 @@ package agent;
 import agent.core.AgentLoop;
 import agent.core.CompactionEconomics;
 import agent.core.Compactor;
+import agent.core.HookRunner;
 import agent.core.LoopEvent;
 import agent.core.Message;
 import agent.core.PermissionDecision;
@@ -14,6 +15,7 @@ import agent.core.SessionTree;
 import agent.core.SidecarAuditor;
 import agent.core.SkillLoader;
 import agent.core.Summarizer;
+import agent.core.TaskScheduler;
 import agent.core.Terminal;
 import agent.core.WorkflowRunner;
 import agent.model.DeepSeekClient;
@@ -30,8 +32,14 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 public final class Main {
@@ -116,6 +124,24 @@ public final class Main {
         String printPrompt = parsePrintPrompt(args);
         boolean headless = printPrompt != null;
         boolean sidecarEnabled = hasFlag(args, "--sidecar");//检查这次工具调用本事是不是危险的
+        //-----------------main接入hook
+        boolean hooksEnabled = hasFlag(args, "--hooks");
+        AtomicInteger hookToolCount = new AtomicInteger();
+        HookRunner hookRunner = hooksEnabled
+                ? new HookRunner(List.of(
+                        new HookRunner.Hook("count-tools", HookRunner.Event.BEFORE_TOOL, ctx -> {
+                            hookToolCount.incrementAndGet();
+                            System.out.println("  [hook before_tool] " + ctx.toolName());
+                        }),
+                        new HookRunner.Hook("session-summary", HookRunner.Event.SESSION_END, ctx ->
+                                System.out.println("[hook session_end] 本次会话共调用工具 " + hookToolCount.get() + " 次"))
+                ), System.out::println)
+                : new HookRunner(List.of(), System.out::println);
+        Consumer<LoopEvent> hookEventConsumer = hookRunner.asEventConsumer();
+        if (hooksEnabled) {
+            System.out.println("fail-open Hooks 已启用");
+        }
+        //-----------------main接入hook
         SidecarAuditor auditor = sidecarEnabled ? new SidecarAuditor(model) : null;
         PermissionPolicy policy = new PermissionPolicy(
                 mode,
@@ -127,6 +153,24 @@ public final class Main {
         System.out.println("权限模式: " + mode + (sidecarEnabled ? " (sidecar 已开启)" : ""));
 
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in));
+        //-----------------定时调度 /loop：单线程读取 stdin 到队列，避免阻塞定时任务注入并防止并发抢读 System.in
+        BlockingQueue<Optional<String>> inputQueue = new LinkedBlockingQueue<>();
+        if (!headless) {
+            Thread stdinReader = new Thread(() -> {
+                try {
+                    String read;
+                    while ((read = in.readLine()) != null) {
+                        inputQueue.put(Optional.of(read));
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    inputQueue.offer(Optional.empty());
+                }
+            }, "stdin-reader");
+            stdinReader.setDaemon(true);
+            stdinReader.start();
+        }
+        //-----------------定时调度 /loop
         //gate的值在后面传进去
         PermissionGate gate = (tool, call) -> switch (policy.decide(tool, call)) {
             case PermissionDecision.Allow ignored -> {
@@ -137,14 +181,10 @@ public final class Main {
                             System.out.println("  [安全审计 HIGH] 拒绝执行 " + call.name() + " (headless 模式不支持交互确认)");
                             yield false;
                         }
-                        synchronized (in) {
-                            System.out.print("  [安全审计 HIGH] 允许执行 " + call.name() + " " + call.arguments() + " ? [y/n] ");
-                            try {
-                                yield "y".equalsIgnoreCase(in.readLine());
-                            } catch (java.io.IOException e) {
-                                yield false;
-                            }
-                        }
+                        //-----------------定时调度 /loop：改为从统一 inputQueue 读取确认，避免与 stdinReader 线程抢读 System.in
+                        System.out.print("  [安全审计 HIGH] 允许执行 " + call.name() + " " + call.arguments() + " ? [y/n] ");
+                        yield "y".equalsIgnoreCase(takeLine(inputQueue));
+                        //-----------------定时调度 /loop
                     }
                 }
                 yield true;
@@ -158,15 +198,10 @@ public final class Main {
                     System.out.println("  [拒绝] " + call.name() + " (headless 模式不支持交互确认: " + a.reason() + ")");
                     yield false;
                 }
-                // 加锁防止 ASK 模式下并发只读工具同时抢读 System.in
-                synchronized (in) {
-                    System.out.print("允许执行 " + call.name() + " " + call.arguments() + " (" + a.reason() + ") ? [y/n] ");
-                    try {
-                        yield "y".equalsIgnoreCase(in.readLine());
-                    } catch (java.io.IOException e) {
-                        yield false;
-                    }
-                }
+                //-----------------定时调度 /loop：改为从统一 inputQueue 读取确认，避免与 stdinReader 线程抢读 System.in
+                System.out.print("允许执行 " + call.name() + " " + call.arguments() + " (" + a.reason() + ") ? [y/n] ");
+                yield "y".equalsIgnoreCase(takeLine(inputQueue));
+                //-----------------定时调度 /loop
             }
         };
 
@@ -258,173 +293,304 @@ public final class Main {
             }
         }
 
-        System.out.println("输入 exit 退出");
+        //-----------------定时调度 /loop：初始化调度器与待执行任务队列
+        ConcurrentLinkedQueue<String> scheduledQueue = new ConcurrentLinkedQueue<>();
+        TaskScheduler scheduler = new TaskScheduler(prompt -> {
+            scheduledQueue.add(prompt);
+            System.out.println();
+            System.out.println("[loop 入队] " + preview(prompt));
+        });
+        //-----------------定时调度 /loop
 
-        while (true) {
-            System.out.print("you> ");
-            String line = in.readLine();
-            if (line == null || line.equals("exit")) break;
-            if (line.isBlank()) continue;
-            if (line.equals("/history")) {
-                List<Message> current = loop.messages();
-                if (current.isEmpty()) {
-                    System.out.println("(当前会话为空)");
-                } else {
-                    for (int i = 0; i < current.size(); i++) {
-                        Message m = current.get(i);
-                        String label = switch (m) {
-                            case Message.User u -> "User      " + preview(u.content());
-                            case Message.Assistant a -> a.toolCalls().isEmpty()
-                                    ? "Assistant " + preview(a.content())
-                                    : "Assistant [toolCalls=" + a.toolCalls().size() + "] " + preview(a.content());
-                            case Message.ToolResult t -> (t.isError() ? "ToolErr   " : "ToolOk    ") + preview(t.content());
-                            case Message.Summary s -> "Summary   " + preview(s.text());
-                        };
-                        System.out.println("  [" + i + "] " + label);
-                    }
+        System.out.println("输入 exit 退出（支持 /history、/rewind、/loop、/loops、/unloop）");
+
+        try {
+            boolean needPrompt = true;
+            while (true) {
+                if (needPrompt) {
+                    System.out.print("you> ");
+                    System.out.flush();
+                    needPrompt = false;
                 }
-                continue;
-            }
-            //------------------------------------- rewind 部分--------------------------------------------
-            if (line.equals("/rewind") || line.startsWith("/rewind ")) {
-                String arg = line.length() > "/rewind".length()
-                        ? line.substring("/rewind".length()).trim()
-                        : "";//  获取读到的数字
-                int index;
-                try {
-                    index = Integer.parseInt(arg);
-                } catch (NumberFormatException e) {
-                    System.out.println("用法: /rewind <下标>（先用 /history 查看下标）");
+                //-----------------定时调度 /loop：空闲时优先取出已到期的定时任务并执行一轮
+                String scheduledPrompt = scheduledQueue.poll();
+                String line;
+                if (scheduledPrompt != null) {
+                    System.out.println();
+                    System.out.println("[loop 执行] " + preview(scheduledPrompt));
+                    runTurn(loop, store, treeNodes, activeNodeIndices, activeUuid, hookEventConsumer, scheduledPrompt);
+                    needPrompt = true;
                     continue;
                 }
-                List<Message> current = loop.messages();
-                if (current.isEmpty()) {
-                    System.out.println("(当前会话为空)");
+                //Optional<T> 是 Java 自带的一个“装单个值的容器盒子”，用来表示 “这里可能有值，也可能没有值”：
+                Optional<String> nextInput = inputQueue.poll(100, TimeUnit.MILLISECONDS);
+                if (nextInput == null) {
                     continue;
                 }
-                if (index < 0 || index >= current.size()) {
-                    System.out.println("下标越界: " + index + "（有效范围 0.." + (current.size() - 1) + "）");
+                if (nextInput.isEmpty()) {
+                    break;
+                }
+                line = nextInput.get();
+                //-----------------定时调度 /loop
+                needPrompt = true;
+                if (line.equals("exit")) break;
+                if (line.isBlank()) continue;
+                //-----------------定时调度 /loop：REPL 命令 /loop、/loops、/unloop
+                if (line.equals("/loop") || line.startsWith("/loop ")) {
+                    String arg = line.length() > "/loop".length()
+                            ? line.substring("/loop".length()).trim()
+                            : "";
+                    int sp = arg.indexOf(' ');
+                    if (sp <= 0) {
+                        System.out.println("用法: /loop <周期> <任务内容>（示例: /loop 30s 检查项目状态）");
+                        continue;
+                    }
+                    String rawInterval = arg.substring(0, sp).trim();
+                    String taskPrompt = arg.substring(sp + 1).trim();
+                    try {
+                        Duration interval = TaskScheduler.parseInterval(rawInterval);
+                        TaskScheduler.Job job = scheduler.schedule(interval, taskPrompt);
+                        System.out.println("已创建定时任务 " + job.id() + "（每 " + rawInterval + "）: " + preview(job.prompt()));
+                    } catch (IllegalArgumentException e) {
+                        System.out.println("[loop] " + e.getMessage());
+                    }
                     continue;
                 }
-                Message target = current.get(index);
-                boolean safeTarget = target instanceof Message.User
-                        || (target instanceof Message.Assistant a && a.toolCalls().isEmpty());
-                if (!safeTarget) {
-                    System.out.println("只能回溯到 User 或无 toolCalls 的 Assistant 消息（避免拆散 tool_call/tool_result 配对）");
+                //只查看任务清单
+                if (line.equals("/loops")) {
+                    List<TaskScheduler.Job> jobs = scheduler.list();
+                    if (jobs.isEmpty()) {
+                        System.out.println("(当前没有定时任务)");
+                    } else {
+                        for (TaskScheduler.Job job : jobs) {
+                            System.out.println("  " + job.id()
+                                    + " [every " + formatDuration(job.interval())
+                                    + ", runs=" + job.runCount() + "] "
+                                    + preview(job.prompt()));
+                        }
+                    }
                     continue;
                 }
-                List<Message> chain;
-                //activeNodeIndices 负责把 /history 里看到的下标，精准翻译成 treeNodes 里的真实下标。
-                if (activeNodeIndices.size() == current.size()) {
-                    int tipTreeIndex = activeNodeIndices.get(index);
-                    List<Integer> nextIndices = activeChainIndices(treeNodes, tipTreeIndex);
-                    activeNodeIndices.clear();
-                    activeNodeIndices.addAll(nextIndices);
-                    activeUuid[0] = treeNodes.get(tipTreeIndex).key();
-                    chain = SessionTree.activeChain(treeNodes, tipTreeIndex);
-                } else {
-                    List<SessionTree.Node> nodes = new ArrayList<>(current.size());
-                    for (Message m : current) {
-                        nodes.add(new SessionTree.Node(null, null, m));
+                //取消某个定时任务
+                if (line.equals("/unloop") || line.startsWith("/unloop ")) {
+                    String target = line.length() > "/unloop".length()
+                            ? line.substring("/unloop".length()).trim()
+                            : "";
+                    if (target.isEmpty()) {
+                        System.out.println("用法: /unloop <job-id|all>");
+                    } else if ("all".equalsIgnoreCase(target)) {
+                        int removed = scheduler.cancelAll();
+                        System.out.println("已取消 " + removed + " 个定时任务");
+                    } else if (scheduler.cancel(target)) {
+                        System.out.println("已取消定时任务 " + target);
+                    } else {
+                        System.out.println("未找到定时任务: " + target);
                     }
-                    chain = SessionTree.activeChain(nodes, index);
-                    activeUuid[0] = SessionTree.fingerprint(target);
+                    continue;
                 }
-                loop.replaceHistory(chain);
-                String targetPreview = switch (target) {
-                    case Message.User u -> "User " + preview(u.content());
-                    case Message.Assistant a -> "Assistant " + preview(a.content());
-                    default -> target.getClass().getSimpleName();
-                };
-                System.out.println("已回溯到 [" + index + "] " + targetPreview + "（当前共 " + chain.size() + " 条消息）");
-                continue;
-            }
-            //---------------------------------------------------------------------------------------------
-            // 先把用户输入实时落盘（当前 LoopEvent 还没有 UserEntered 事件）
-            safeAppendNode(store, treeNodes, activeNodeIndices, activeUuid, new Message.User(line));
-            System.out.print("agent> ");
-            boolean[] needNewline = {false};//光标现在是不是停在流式文字末尾、还没换行
-            boolean[] inReasoning = {false};//现在是不是正在打印模型的思考过程
-            Consumer<LoopEvent> onEvent = event -> {
-                switch (event) {
-                    case LoopEvent.ReasoningDelta e -> {
-                        if (!inReasoning[0]) {
-                            System.out.print("[思考] ");
-                            inReasoning[0] = true;
+                //-----------------定时调度 /loop
+                if (line.equals("/history")) {
+                    List<Message> current = loop.messages();
+                    if (current.isEmpty()) {
+                        System.out.println("(当前会话为空)");
+                    } else {
+                        for (int i = 0; i < current.size(); i++) {
+                            Message m = current.get(i);
+                            String label = switch (m) {
+                                case Message.User u -> "User      " + preview(u.content());
+                                case Message.Assistant a -> a.toolCalls().isEmpty()
+                                        ? "Assistant " + preview(a.content())
+                                        : "Assistant [toolCalls=" + a.toolCalls().size() + "] " + preview(a.content());
+                                case Message.ToolResult t -> (t.isError() ? "ToolErr   " : "ToolOk    ") + preview(t.content());
+                                case Message.Summary s -> "Summary   " + preview(s.text());
+                            };
+                            System.out.println("  [" + i + "] " + label);
                         }
-                        System.out.print(e.text());
-                        needNewline[0] = true;
                     }
-                    case LoopEvent.TextDelta e -> {
-                        if (inReasoning[0]) {
-                            System.out.println();
-                            System.out.print("agent> ");
-                            inReasoning[0] = false;
-                        }
-                        System.out.print(e.text());
-                        needNewline[0] = true;
-                    }
-                    case LoopEvent.Compacted e -> {
-                        if (needNewline[0]) {
-                            System.out.println();
-                            needNewline[0] = false;
-                        }
-                        System.out.println("  == 压缩摘要 " + preview(e.summary().text()));
-                        safeAppendNode(store, treeNodes, activeNodeIndices, activeUuid, e.summary());
-                    }
-                    case LoopEvent.ModelCallFinished e -> safeAppendNode(store, treeNodes, activeNodeIndices, activeUuid, e.message());
-                    case LoopEvent.ToolCallStarted e -> {
-                        if (needNewline[0]) {
-                            System.out.println();
-                            needNewline[0] = false;
-                        }
-                        System.out.println("  -> 调用 " + e.call().name() + " " + preview(e.call().arguments()));
-                    }
-                    case LoopEvent.ToolCallFinished e -> {
-                        String label = e.result().isError() ? "  <- 错误 " : "  <- 结果 ";
-                        System.out.println(label + preview(e.result().content()));
-                        safeAppendNode(store, treeNodes, activeNodeIndices, activeUuid, e.result());
-                    }
-                    case LoopEvent.Usage e -> {
-                        if (needNewline[0]) {
-                            System.out.println();
-                            needNewline[0] = false;
-                        }
-                        System.out.println("  [usage] in=" + e.usage().promptTokens()
-                                + " (cache " + e.usage().cacheHitPercent() + "%)"
-                                + " out=" + e.usage().completionTokens());
-                    }
-                    case LoopEvent.GateInjected e -> {
-                        if (needNewline[0]) {
-                            System.out.println();
-                            needNewline[0] = false;
-                        }
-                        System.out.println("  [stop gate] " + preview(e.note()));
-                    }
-                    case LoopEvent.LoopDetected e -> {
-                        if (needNewline[0]) {
-                            System.out.println();
-                            needNewline[0] = false;
-                        }
-                        System.out.println("  [循环检测 #" + e.attempt() + "] " + e.kind() + ": " + e.evidence());
-                    }
-                    case LoopEvent.TurnStarted e -> {
-                    }
-                    case LoopEvent.TurnFinished e -> {
-                    }
+                    continue;
                 }
-            };
-            Terminal terminal = loop.run(line, onEvent);
-            if (needNewline[0]) {
-                System.out.println();
+                //------------------------------------- rewind 部分--------------------------------------------
+                if (line.equals("/rewind") || line.startsWith("/rewind ")) {
+                    String arg = line.length() > "/rewind".length()
+                            ? line.substring("/rewind".length()).trim()
+                            : "";//  获取读到的数字
+                    int index;
+                    try {
+                        index = Integer.parseInt(arg);
+                    } catch (NumberFormatException e) {
+                        System.out.println("用法: /rewind <下标>（先用 /history 查看下标）");
+                        continue;
+                    }
+                    List<Message> current = loop.messages();
+                    if (current.isEmpty()) {
+                        System.out.println("(当前会话为空)");
+                        continue;
+                    }
+                    if (index < 0 || index >= current.size()) {
+                        System.out.println("下标越界: " + index + "（有效范围 0.." + (current.size() - 1) + "）");
+                        continue;
+                    }
+                    Message target = current.get(index);
+                    boolean safeTarget = target instanceof Message.User
+                            || (target instanceof Message.Assistant a && a.toolCalls().isEmpty());
+                    if (!safeTarget) {
+                        System.out.println("只能回溯到 User 或无 toolCalls 的 Assistant 消息（避免拆散 tool_call/tool_result 配对）");
+                        continue;
+                    }
+                    List<Message> chain;
+                    //activeNodeIndices 负责把 /history 里看到的下标，精准翻译成 treeNodes 里的真实下标。
+                    if (activeNodeIndices.size() == current.size()) {
+                        int tipTreeIndex = activeNodeIndices.get(index);
+                        List<Integer> nextIndices = activeChainIndices(treeNodes, tipTreeIndex);
+                        activeNodeIndices.clear();
+                        activeNodeIndices.addAll(nextIndices);
+                        activeUuid[0] = treeNodes.get(tipTreeIndex).key();
+                        chain = SessionTree.activeChain(treeNodes, tipTreeIndex);
+                    } else {
+                        List<SessionTree.Node> nodes = new ArrayList<>(current.size());
+                        for (Message m : current) {
+                            nodes.add(new SessionTree.Node(null, null, m));
+                        }
+                        chain = SessionTree.activeChain(nodes, index);
+                        activeUuid[0] = SessionTree.fingerprint(target);
+                    }
+                    loop.replaceHistory(chain);
+                    String targetPreview = switch (target) {
+                        case Message.User u -> "User " + preview(u.content());
+                        case Message.Assistant a -> "Assistant " + preview(a.content());
+                        default -> target.getClass().getSimpleName();
+                    };
+                    System.out.println("已回溯到 [" + index + "] " + targetPreview + "（当前共 " + chain.size() + " 条消息）");
+                    continue;
+                }
+                //---------------------------------------------------------------------------------------------
+                runTurn(loop, store, treeNodes, activeNodeIndices, activeUuid, hookEventConsumer, line);
             }
-            if (terminal.reason() == Terminal.Reason.MAX_TURNS) {
-                System.out.println("[提示] 本轮已达到最大轮数上限，可以继续输入指令。");
-            } else if (terminal.reason() == Terminal.Reason.ABORTED) {
-                System.out.println("[提示] 检测到重复死循环，已中止本轮。请换一种说法或给出更多线索。");
+        } finally {
+            //-----------------定时调度 /loop：退出 REPL 时确保关闭后台调度线程
+            scheduler.close();
+            //-----------------定时调度 /loop
+        }
+        //-----------------main接入hook
+        hookRunner.fire(HookRunner.Event.SESSION_END, HookRunner.Context.ofSessionEnd("exit"));
+        //-----------------main接入hook
+    }
+
+    //-----------------定时调度 /loop：从原 while 循环中抽出的单轮执行逻辑，供用户输入和定时任务共用
+    private static void runTurn(AgentLoop loop,
+                                SessionStore store,
+                                List<SessionTree.Node> treeNodes,
+                                List<Integer> activeNodeIndices,
+                                String[] activeUuid,
+                                Consumer<LoopEvent> hookEventConsumer,
+                                String line) throws Exception {
+        // 先把用户输入实时落盘（当前 LoopEvent 还没有 UserEntered 事件）
+        safeAppendNode(store, treeNodes, activeNodeIndices, activeUuid, new Message.User(line));
+        System.out.print("agent> ");
+        boolean[] needNewline = {false};//光标现在是不是停在流式文字末尾、还没换行
+        boolean[] inReasoning = {false};//现在是不是正在打印模型的思考过程
+        Consumer<LoopEvent> onEvent = event -> {
+            //-----------------main接入hook
+            hookEventConsumer.accept(event);
+            //-----------------main接入hook
+            switch (event) {
+                case LoopEvent.ReasoningDelta e -> {
+                    if (!inReasoning[0]) {
+                        System.out.print("[思考] ");
+                        inReasoning[0] = true;
+                    }
+                    System.out.print(e.text());
+                    needNewline[0] = true;
+                }
+                case LoopEvent.TextDelta e -> {
+                    if (inReasoning[0]) {
+                        System.out.println();
+                        System.out.print("agent> ");
+                        inReasoning[0] = false;
+                    }
+                    System.out.print(e.text());
+                    needNewline[0] = true;
+                }
+                case LoopEvent.Compacted e -> {
+                    if (needNewline[0]) {
+                        System.out.println();
+                        needNewline[0] = false;
+                    }
+                    System.out.println("  == 压缩摘要 " + preview(e.summary().text()));
+                    safeAppendNode(store, treeNodes, activeNodeIndices, activeUuid, e.summary());
+                }
+                case LoopEvent.ModelCallFinished e -> safeAppendNode(store, treeNodes, activeNodeIndices, activeUuid, e.message());
+                case LoopEvent.ToolCallStarted e -> {
+                    if (needNewline[0]) {
+                        System.out.println();
+                        needNewline[0] = false;
+                    }
+                    System.out.println("  -> 调用 " + e.call().name() + " " + preview(e.call().arguments()));
+                }
+                case LoopEvent.ToolCallFinished e -> {
+                    String label = e.result().isError() ? "  <- 错误 " : "  <- 结果 ";
+                    System.out.println(label + preview(e.result().content()));
+                    safeAppendNode(store, treeNodes, activeNodeIndices, activeUuid, e.result());
+                }
+                case LoopEvent.Usage e -> {
+                    if (needNewline[0]) {
+                        System.out.println();
+                        needNewline[0] = false;
+                    }
+                    System.out.println("  [usage] in=" + e.usage().promptTokens()
+                            + " (cache " + e.usage().cacheHitPercent() + "%)"
+                            + " out=" + e.usage().completionTokens());
+                    safeAppendUsage(Path.of("usage.jsonl"), e.usage());
+                }
+                case LoopEvent.GateInjected e -> {
+                    if (needNewline[0]) {
+                        System.out.println();
+                        needNewline[0] = false;
+                    }
+                    System.out.println("  [stop gate] " + preview(e.note()));
+                }
+                case LoopEvent.LoopDetected e -> {
+                    if (needNewline[0]) {
+                        System.out.println();
+                        needNewline[0] = false;
+                    }
+                    System.out.println("  [循环检测 #" + e.attempt() + "] " + e.kind() + ": " + e.evidence());
+                }
+                case LoopEvent.TurnStarted e -> {
+                }
+                case LoopEvent.TurnFinished e -> {
+                }
             }
+        };
+        Terminal terminal = loop.run(line, onEvent);
+        if (needNewline[0]) {
+            System.out.println();
+        }
+        if (terminal.reason() == Terminal.Reason.MAX_TURNS) {
+            System.out.println("[提示] 本轮已达到最大轮数上限，可以继续输入指令。");
+        } else if (terminal.reason() == Terminal.Reason.ABORTED) {
+            System.out.println("[提示] 检测到重复死循环，已中止本轮。请换一种说法或给出更多线索。");
         }
     }
+
+    //-----------------定时调度 /loop：辅助方法（从队列读一行、格式化周期显示）
+    private static String takeLine(BlockingQueue<Optional<String>> inputQueue) {
+        try {
+            return inputQueue.take().orElse("");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "";
+        }
+    }
+    //把 Java 的 Duration 时间间隔对象，重新格式化成人类好读的简写字符串（给 /loop 创建成功提示和 /loops 列表展示用）。
+    private static String formatDuration(Duration d) {
+        long seconds = d.toSeconds();
+        if (seconds % 86_400 == 0) return (seconds / 86_400) + "d";
+        if (seconds % 3_600 == 0) return (seconds / 3_600) + "h";
+        if (seconds % 60 == 0) return (seconds / 60) + "m";
+        return seconds + "s";
+    }
+    //-----------------定时调度 /loop
 
     static String banner() {
         return "new-agent 0.1.0 on Java " + Runtime.version().feature();
@@ -532,6 +698,21 @@ public final class Main {
             store.appendNode(node);
         } catch (java.io.IOException e) {
             System.err.println("[警告] 会话写入失败: " + e.getMessage());
+        }
+    }
+
+    // 实时落盘 token 用量到本地 usage.jsonl，方便统计每次/每周消耗；写盘失败只打印警告。
+    private static void safeAppendUsage(Path file, agent.core.ModelUsage usage) {
+        String line = "{\"ts\":\"" + java.time.Instant.now()
+                + "\",\"promptTokens\":" + usage.promptTokens()
+                + ",\"completionTokens\":" + usage.completionTokens()
+                + ",\"cacheHitTokens\":" + usage.cacheHitTokens()
+                + "}\n";
+        try {
+            java.nio.file.Files.writeString(file, line,
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+        } catch (java.io.IOException e) {
+            System.err.println("[警告] 用量写入失败: " + e.getMessage());
         }
     }
 
