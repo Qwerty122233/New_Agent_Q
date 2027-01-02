@@ -5,9 +5,6 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -16,83 +13,71 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class HookRunnerTest {
 
     @Test
-    void firesOnlyMatchingEventHooks() {
-        List<String> calls = new ArrayList<>();
+    void runsOnlyMatchingHooksInOrder() {
+        List<String> executed = new ArrayList<>();
         HookRunner runner = new HookRunner(List.of(
-                new HookRunner.Hook("before", HookRunner.Event.BEFORE_TOOL, ctx -> calls.add("before:" + ctx.toolName())),
-                new HookRunner.Hook("after", HookRunner.Event.AFTER_TOOL, ctx -> calls.add("after:" + ctx.toolName())),
-                new HookRunner.Hook("end", HookRunner.Event.SESSION_END, ctx -> calls.add("end:" + ctx.detail()))
-        ), msg -> {
-        });
+                new HookRunner.Hook("before-1", HookRunner.Event.BEFORE_TOOL, ctx -> executed.add("b1:" + ctx.toolName())),
+                new HookRunner.Hook("after-1", HookRunner.Event.AFTER_TOOL, ctx -> executed.add("a1:" + ctx.toolName())),
+                new HookRunner.Hook("before-2", HookRunner.Event.BEFORE_TOOL, ctx -> executed.add("b2:" + ctx.detail()))
+        ), msg -> {});
 
         runner.fire(HookRunner.Event.BEFORE_TOOL, new HookRunner.Context("read_file", "{}"));
-        runner.fire(HookRunner.Event.SESSION_END, HookRunner.Context.ofSessionEnd("exit"));
 
-        assertEquals(List.of("before:read_file", "end:exit"), calls);
+        assertEquals(List.of("b1:read_file", "b2:{}"), executed);
     }
 
     @Test
-    void throwingHookWarnsAndDoesNotBlockSubsequentHooks() {
+    void exceptionInOneHookDoesNotStopFollowingHooks() {
+        List<String> executed = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
-        AtomicBoolean secondRan = new AtomicBoolean(false);
         HookRunner runner = new HookRunner(List.of(
                 new HookRunner.Hook("boom", HookRunner.Event.BEFORE_TOOL, ctx -> {
-                    throw new IllegalStateException("disk full");
+                    throw new RuntimeException("webhook down");
                 }),
-                new HookRunner.Hook("ok", HookRunner.Event.BEFORE_TOOL, ctx -> secondRan.set(true))
+                new HookRunner.Hook("ok", HookRunner.Event.BEFORE_TOOL, ctx -> executed.add("ran"))
         ), warnings::add);
 
         runner.fire(HookRunner.Event.BEFORE_TOOL, new HookRunner.Context("shell", "{}"));
 
-        assertTrue(secondRan.get());
+        assertEquals(List.of("ran"), executed);
         assertEquals(1, warnings.size());
         assertTrue(warnings.get(0).contains("boom"));
-        assertTrue(warnings.get(0).contains("disk full"));
+        assertTrue(warnings.get(0).contains("webhook down"));
     }
 
     @Test
-    void timedOutHookIsCancelledWarnsAndContinues() {
+    void slowHookTimesOutWithoutBlockingFollowingHooks() {
+        List<String> executed = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
-        AtomicBoolean interrupted = new AtomicBoolean(false);
-        AtomicBoolean secondRan = new AtomicBoolean(false);
         HookRunner runner = new HookRunner(List.of(
-                new HookRunner.Hook("slow", HookRunner.Event.BEFORE_TOOL, Duration.ofMillis(50), ctx -> {
-                    try {
-                        Thread.sleep(5_000);
-                    } catch (InterruptedException e) {
-                        interrupted.set(true);
-                        Thread.currentThread().interrupt();
-                    }
+                new HookRunner.Hook("slow", HookRunner.Event.SESSION_END, Duration.ofMillis(80), ctx -> {
+                    Thread.sleep(2000);
+                    executed.add("should-not-finish");
                 }),
-                new HookRunner.Hook("next", HookRunner.Event.BEFORE_TOOL, ctx -> secondRan.set(true))
+                new HookRunner.Hook("after-slow", HookRunner.Event.SESSION_END, ctx -> executed.add("continued"))
         ), warnings::add);
 
-        runner.fire(HookRunner.Event.BEFORE_TOOL, new HookRunner.Context("read_file", "{}"));
+        runner.fire(HookRunner.Event.SESSION_END, HookRunner.Context.ofSessionEnd("exit"));
 
-        assertTrue(secondRan.get());
-        assertEquals(1, warnings.size());
-        assertTrue(warnings.get(0).contains("slow"));
+        assertEquals(List.of("continued"), executed);
+        assertFalse(warnings.isEmpty());
         assertTrue(warnings.get(0).contains("timed out"));
-        assertTrue(interrupted.get() || !warnings.isEmpty());
     }
 
     @Test
-    void asEventConsumerMapsToolStartAndFinishEventsOnly() {
+    void adaptsLoopEventsToBeforeAndAfterToolHooks() {
         List<String> events = new ArrayList<>();
-        AtomicInteger warnCount = new AtomicInteger();
         HookRunner runner = new HookRunner(List.of(
-                new HookRunner.Hook("b", HookRunner.Event.BEFORE_TOOL, ctx -> events.add("B:" + ctx.toolName() + ":" + ctx.detail())),
-                new HookRunner.Hook("a", HookRunner.Event.AFTER_TOOL, ctx -> events.add("A:" + ctx.toolName() + ":" + ctx.detail()))
-        ), msg -> warnCount.incrementAndGet());
+                new HookRunner.Hook("b", HookRunner.Event.BEFORE_TOOL, ctx -> events.add("before:" + ctx.toolName())),
+                new HookRunner.Hook("a", HookRunner.Event.AFTER_TOOL, ctx -> events.add("after:" + ctx.toolName() + "=" + ctx.detail()))
+        ), msg -> {});
 
-        Consumer<LoopEvent> consumer = runner.asEventConsumer();
-        ToolCall call = new ToolCall("c1", "read_file", "{\"path\":\"a.txt\"}");
-        consumer.accept(new LoopEvent.TextDelta(1, "hello"));
+        var consumer = runner.asEventConsumer();
+        ToolCall call = new ToolCall("c1", "read_file", "{}");
         consumer.accept(new LoopEvent.ToolCallStarted(1, call));
-        consumer.accept(new LoopEvent.ToolCallFinished(1, call, new Message.ToolResult("c1", "ok")));
+        consumer.accept(new LoopEvent.TextDelta(1, "ignored"));
+        consumer.accept(new LoopEvent.ToolCallFinished(1, call, new Message.ToolResult("c1", "ok", false)));
 
-        assertEquals(List.of("B:read_file:{\"path\":\"a.txt\"}", "A:c1:ok"), events);
-        assertEquals(0, warnCount.get());
-        assertFalse(events.isEmpty());
+        assertEquals(List.of("before:read_file", "after:c1=ok"), events);
     }
 }

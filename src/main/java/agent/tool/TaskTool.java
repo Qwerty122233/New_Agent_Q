@@ -9,7 +9,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.List;
 
-// TODO(S8-C): 子代理工具 task（参考 wudao core/src/agents/subagent.ts）。
+// 子代理工具 task（参考 wudao core/src/agents/subagent.ts）。
 // 本质：把一个全新的、隔离上下文的 AgentLoop 包装成一个普通 Tool。
 // 父 Agent 调 task 时，子代理自己跑多轮排查，最后只把简洁的总结返回给父 Agent。
 public final class TaskTool implements Tool {
