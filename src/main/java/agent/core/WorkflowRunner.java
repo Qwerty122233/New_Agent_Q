@@ -7,7 +7,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
-// TODO(WF-3): 确定性工作流执行器（参考 wudao engine/src/workflow/runner.ts）。
+// 确定性工作流执行器（参考 wudao engine/src/workflow/runner.ts）。
 // 和 AgentLoop 平级并列：步骤由代码固定编排，靠 WorkflowJournal 实现崩溃断点续跑、零重复调模型。
 public final class WorkflowRunner {
 

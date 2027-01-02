@@ -119,6 +119,11 @@ public final class Main {
         List<Tool> tools = new ArrayList<>(baseTools);
         tools.add(todoTool);
         tools.add(new TaskTool(model, baseTools, 8));
+        //-----------------持久后台Shell---------
+        PersistentShellManager bgShellManager = new PersistentShellManager(root);//在后台创建一个Shell会话管理器，所有通过它启动的命令都会以root作为工作目录
+        tools.add(new BgShellTool(bgShellManager));//把管理器包装成大模型可见的工具bg_shell  然后AgentLoop和大模型就能调用它来启停和查看后台任务
+        Runtime.getRuntime().addShutdownHook(new Thread(bgShellManager::close, "bg-shell-shutdown"));//退出钩子强杀所有未结束进程
+        //-----------------持久后台Shell---------
 
         PermissionMode mode = parseMode(args); //启动模式  主要是用来询问怎么使用工具的
         String printPrompt = parsePrintPrompt(args);
@@ -470,6 +475,9 @@ public final class Main {
             //-----------------定时调度 /loop：退出 REPL 时确保关闭后台调度线程
             scheduler.close();
             //-----------------定时调度 /loop
+            //-----------------持久后台Shell---------
+            bgShellManager.close();
+            //-----------------持久后台Shell---------
         }
         //-----------------main接入hook
         hookRunner.fire(HookRunner.Event.SESSION_END, HookRunner.Context.ofSessionEnd("exit"));
